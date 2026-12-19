@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# 16MB flash: single factory app, LittleFS system area, and internal ebook fallback.
+nvs,      data, nvs,     0x9000,   0x5000,
+phy_init, data, phy,     0xF000,   0x1000,
+factory,  app,  factory, 0x10000,  0x500000,
+spiffs,   data, spiffs,  0x510000, 0x100000,
+ebooks,   data, 0x82,    0x610000, 0x9F0000,

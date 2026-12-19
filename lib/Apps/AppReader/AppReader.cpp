@@ -1,0 +1,2250 @@
+#include "AppReader.h"
+#include "AppHeader.h"
+#include "SoundMgr.h"
+#include "DisplayMgr.h"
+#include "InputMgr.h"
+#include "FontMgr.h"
+#include "BatteryMgr.h"
+#include "icon_reader.h"
+#include "Book32FS.h"
+#include "Config.h"
+#include "UiScale.h"
+#include "HomeFooter.h"
+#include "ReaderFonts.h"
+#include "ShelfArt.h"
+#include "ReaderFontSize.h"
+#include "PageFlip.h"
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <Fonts/FreeSans12pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <map>
+#include <utility>
+#include <math.h>
+
+static const char* READER_PROGRESS_PATH = "/reader_progress.json";
+static const uint32_t READER_LAYOUT_VERSION = 8;
+static const unsigned long PROGRESS_SAVE_DELAY_MS = 2000;
+
+// The offline library is a bookshelf. Covers are decoded and cached at
+// the dimensions used by the landscape TRMNL panel.
+#if BOOK32_LANDSCAPE_UI
+// Landscape TRMNL OG: four columns x two rows with room for cover thumbnails.
+static const int LIBRARY_COVER_WIDTH = 124;
+static const int LIBRARY_COVER_HEIGHT = 148;
+#else
+static const int LIBRARY_COVER_WIDTH = 104;
+static const int LIBRARY_COVER_HEIGHT = 138;
+#endif
+
+static const char* COVER_CACHE_DIR = "/.covers";
+static const uint32_t COVER_CACHE_MAGIC = 0x43323342;  // B32C
+// Bump when the cover decoding pipeline changes so old thumbnails re-render.
+static const uint16_t COVER_CACHE_VERSION = 2;
+
+struct __attribute__((packed)) CoverCacheHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t maxWidth;
+    uint16_t maxHeight;
+    uint16_t width;   // 0 when the book has no decodable cover
+    uint16_t height;
+    uint32_t bookSize;
+    uint32_t bookModified;
+};
+
+static String coverCachePath(const String& bookPath) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < bookPath.length(); i++) {
+        hash ^= static_cast<uint8_t>(bookPath[i]);
+        hash *= 16777619u;
+    }
+    char name[24];
+    snprintf(name, sizeof(name), "/%08lx.bin", static_cast<unsigned long>(hash));
+    return String(COVER_CACHE_DIR) + name;
+}
+
+static uint32_t fingerprintBook(const String& path, uint32_t& sizeOut) {
+    sizeOut = 0;
+    File file = EbookFS.open(path, FILE_READ);
+    if (!file) return 0;
+
+    sizeOut = static_cast<uint32_t>(file.size());
+    uint32_t hash = 2166136261u;
+    auto mix = [&hash](uint8_t value) {
+        hash ^= value;
+        hash *= 16777619u;
+    };
+    for (int shift = 0; shift < 32; shift += 8) mix(static_cast<uint8_t>((sizeOut >> shift) & 0xFF));
+
+    uint8_t buffer[256];
+    size_t read = file.read(buffer, sizeof(buffer));
+    for (size_t i = 0; i < read; i++) mix(buffer[i]);
+
+    if (sizeOut > sizeof(buffer)) {
+        file.seek(sizeOut - sizeof(buffer));
+        read = file.read(buffer, sizeof(buffer));
+        for (size_t i = 0; i < read; i++) mix(buffer[i]);
+    }
+    file.close();
+    return hash;
+}
+
+static String normalizedBookName(const String& path) {
+    String name = path;
+    int slash = name.lastIndexOf('/');
+    if (slash >= 0) name = name.substring(slash + 1);
+    slash = name.lastIndexOf('\\');
+    if (slash >= 0) name = name.substring(slash + 1);
+    return name;
+}
+
+static int textWidthForFont(Book32Display& display, const char* text, const GFXfont* font) {
+    int16_t x1, y1;
+    uint16_t w, h;
+    display.setFont(font);
+    display.setTextSize(1);
+    display.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+    return w;
+}
+
+static void drawTextWithFont(Book32Display& display, const char* text, int x, int y, const GFXfont* font, uint16_t color) {
+    display.setFont(font);
+    display.setTextColor(color);
+    display.setTextSize(1);
+    display.setCursor(x, y);
+    display.print(text);
+}
+
+static int nextUtf8Boundary(const String& text, int offset) {
+    if (offset >= static_cast<int>(text.length())) return text.length();
+    int next = offset + 1;
+    while (next < static_cast<int>(text.length()) &&
+           (static_cast<uint8_t>(text[next]) & 0xC0) == 0x80) next++;
+    return next;
+}
+
+static void removeLastUtf8Codepoint(String& text) {
+    if (text.length() == 0) return;
+    int start = text.length() - 1;
+    while (start > 0 && (static_cast<uint8_t>(text[start]) & 0xC0) == 0x80) start--;
+    text.remove(start);
+}
+
+static int fittingPrefix(Book32Display& display, const String& text, const GFXfont* font, int maxWidth) {
+    int offset = 0;
+    int fitted = 0;
+    while (offset < static_cast<int>(text.length())) {
+        int next = nextUtf8Boundary(text, offset);
+        if (textWidthForFont(display, text.substring(0, next).c_str(), font) > maxWidth) break;
+        fitted = next;
+        offset = next;
+    }
+    return fitted;
+}
+
+static std::vector<String> wrapLibraryTitle(Book32Display& display, String title, const GFXfont* font,
+                                            int maxWidth, int maxLines) {
+    std::vector<String> lines;
+    lines.reserve(maxLines);
+    title.trim();
+    String line;
+    int position = 0;
+    bool truncated = false;
+
+    while (position < static_cast<int>(title.length())) {
+        while (position < static_cast<int>(title.length()) &&
+               isspace(static_cast<unsigned char>(title[position]))) position++;
+        if (position >= static_cast<int>(title.length())) break;
+
+        int wordEnd = position;
+        while (wordEnd < static_cast<int>(title.length()) &&
+               !isspace(static_cast<unsigned char>(title[wordEnd]))) wordEnd++;
+        String word = title.substring(position, wordEnd);
+        position = wordEnd;
+
+        String candidate = line.length() > 0 ? line + " " + word : word;
+        if (textWidthForFont(display, candidate.c_str(), font) <= maxWidth) {
+            line = candidate;
+            continue;
+        }
+
+        if (line.length() > 0) {
+            lines.push_back(line);
+            line = "";
+            if (static_cast<int>(lines.size()) >= maxLines) {
+                truncated = true;
+                break;
+            }
+        }
+
+        while (word.length() > 0) {
+            int fitted = fittingPrefix(display, word, font, maxWidth);
+            if (fitted <= 0) fitted = nextUtf8Boundary(word, 0);
+            line = word.substring(0, fitted);
+            word.remove(0, fitted);
+            if (word.length() == 0) break;
+
+            lines.push_back(line);
+            line = "";
+            if (static_cast<int>(lines.size()) >= maxLines) {
+                truncated = true;
+                break;
+            }
+        }
+        if (truncated) break;
+    }
+
+    if (!truncated && line.length() > 0) lines.push_back(line);
+    if (lines.empty()) lines.push_back("");
+    if (static_cast<int>(lines.size()) > maxLines) {
+        lines.resize(maxLines);
+        truncated = true;
+    }
+    if (position < static_cast<int>(title.length())) truncated = true;
+
+    if (truncated) {
+        String& last = lines.back();
+        last.trim();
+        while (last.length() > 0 && textWidthForFont(display, (last + "...").c_str(), font) > maxWidth) {
+            removeLastUtf8Codepoint(last);
+            last.trim();
+        }
+        last += "...";
+    }
+    return lines;
+}
+
+static String titleFromFilename(String name) {
+    String lower = name;
+    lower.toLowerCase();
+    if (lower.endsWith(".epub")) name.remove(name.length() - 5);
+    else if (lower.endsWith(".cbz")) name.remove(name.length() - 4);
+    name.replace('_', ' ');
+    name.trim();
+    return name;
+}
+
+static void loadBookMetadata(std::map<String, String>& metadata) {
+    metadata.clear();
+
+    File file;
+    if (SystemFS.exists("/books_meta.json")) {
+        file = SystemFS.open("/books_meta.json", "r");
+    } else if (EbookFS.exists("/books_meta.json")) {
+        file = EbookFS.open("/books_meta.json", "r");
+    }
+
+    if (!file) return;
+
+    DynamicJsonDocument doc(4096);
+    DeserializationError error = deserializeJson(doc, file);
+    file.close();
+    if (error || !doc.is<JsonObject>()) return;
+
+    JsonObject obj = doc.as<JsonObject>();
+    for (JsonPair pair : obj) {
+        metadata[String(pair.key().c_str())] = pair.value().as<String>();
+    }
+}
+
+static void saveBookMetadata(const std::map<String, String>& metadata) {
+    DynamicJsonDocument doc(4096);
+    for (const auto& item : metadata) doc[item.first] = item.second;
+
+    File file = SystemFS.open("/books_meta.json", FILE_WRITE);
+    if (!file) return;
+    serializeJson(doc, file);
+    file.close();
+}
+
+struct LibraryRect {
+    int x, y, w, h;
+    bool contains(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+};
+
+static LibraryRect unionLibraryRect(LibraryRect a, LibraryRect b) {
+    int x1 = min(a.x, b.x);
+    int y1 = min(a.y, b.y);
+    int x2 = max(a.x + a.w, b.x + b.w);
+    int y2 = max(a.y + a.h, b.y + b.h);
+    return {x1, y1, x2 - x1, y2 - y1};
+}
+
+// Where everything on the bookcase screen goes, for drawing, partial
+// refreshes and touch alike.
+struct Bookcase {
+#if BOOK32_LANDSCAPE_UI
+    static constexpr int COLS = 4, ROWS = 2, PER_PAGE = COLS * ROWS;
+    static constexpr int HEADER_H = 70, FOOTER_H = 54;
+#else
+    static constexpr int COLS = 3, ROWS = 3, PER_PAGE = COLS * ROWS;
+    static constexpr int HEADER_H = 92, FOOTER_H = 84;
+#endif
+    static constexpr int SIDE = 22;
+    static constexpr int PLANK_SHADOW = 6;
+    int w, h;
+    float unit;                                        // 1.0 on a 480 pixel wide screen
+#if BOOK32_LANDSCAPE_UI
+    Bookcase(int width, int height) : w(width), h(height), unit(height / 480.0f) {}
+#else
+    Bookcase(int width, int height) : w(width), h(height), unit(width / 480.0f) {}
+#endif
+    int top() const { return HEADER_H + 4; }
+    int rowH() const { return (h - FOOTER_H - top()) / ROWS; }
+    int cellW() const { return (w - 2 * SIDE) / COLS; }
+    // The front of the plank a row's books stand on, at the bottom of the
+    // row; the titles are written on it, each under its book.
+    int plankY(int row) const {
+        return top() + (row + 1) * rowH() - ShelfArt::plankFront(unit) - PLANK_SHADOW;
+    }
+    int plankX() const { return SIDE - 10; }
+    int plankW() const { return w - 2 * SIDE + 20; }
+    // One book's whole place: its caption, cover space and plank.
+    LibraryRect cell(int slot) const {
+        return {SIDE + (slot % COLS) * cellW(), top() + (slot / COLS) * rowH(), cellW(), rowH()};
+    }
+    // Where books stand: on the plank's top, behind its front edge.
+    int standY(int row) const { return ShelfArt::standY(plankY(row), unit); }
+    // The cover box, centered in its cell (with its pages) and standing on the plank.
+    LibraryRect cover(int slot) const {
+        const LibraryRect c = cell(slot);
+        return {c.x + (c.w - LIBRARY_COVER_WIDTH - ShelfArt::bookExtra(unit)) / 2,
+                standY(slot / COLS) - LIBRARY_COVER_HEIGHT, LIBRARY_COVER_WIDTH, LIBRARY_COVER_HEIGHT};
+    }
+    int slotAt(int x, int y) const {
+        for (int slot = 0; slot < PER_PAGE; ++slot) if (cell(slot).contains(x, y)) return slot;
+        return -1;
+    }
+    // The selectable settings gear in the top-left corner.
+    LibraryRect button(bool = false) const { return {10, 10, 48, 48}; }
+    bool buttonHit(int x, int y) const { return button().contains(x, y); }
+    LibraryRect footer() const { return {0, h - FOOTER_H, w, FOOTER_H}; }
+};
+
+AppReader::AppReader() {
+    _state = VIEW_LIBRARY;
+    _selectedBookIndex = 0; // Start on the first book.
+    _scrollOffset = 0;
+    _booksScanned = false;
+    _libraryFirstDraw = true;
+    _librarySelectionOnlyRedraw = false;
+    _resumeSavedBookOnStart = false;
+    _previousBookIndex = -1;
+    _epubLoader = nullptr;
+    _textRenderer = nullptr;
+    _currentChapter = 0;
+    _currentBookSize = 0;
+    _currentBookFingerprint = 0;
+    _currentPage = 0;
+    _needsRedraw = true;
+    _currentPageRender = {0, 0, false, 0, 0};
+    _currentPageRenderValid = false;
+    _pageTurnsSinceRefresh = 0;
+    _totalBookPages = 0;
+    _refreshEveryNPages = READER_FULL_REFRESH_INTERVAL_DEFAULT;
+    _fontPx = ReaderFontSize::defaultPx();
+    _useOpenSans = strcmp(READER_FONT_FAMILY_DEFAULT, "openSans") == 0;
+    _showChapter = true;
+    _showPageNumber = true;
+    _showReadingPercentage = true;
+    _readingFirstDraw = true;
+    _language = ReaderLanguage::ENGLISH;
+    _shelfTitle = ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_TITLE);
+    loadSettings();
+}
+
+void AppReader::loadSettings() {
+    // Try EbookFS first (where uploadfs puts files), then SystemFS
+    File file;
+    if (EbookFS.exists("/reader_config.json")) {
+        file = EbookFS.open("/reader_config.json", "r");
+    } else if (SystemFS.exists("/reader_config.json")) {
+        file = SystemFS.open("/reader_config.json", "r");
+    }
+
+    if (file) {
+        DynamicJsonDocument doc(768);
+        if (!deserializeJson(doc, file)) {
+            if (doc.containsKey("refreshFrequency")) _refreshEveryNPages = doc["refreshFrequency"];
+            _fontPx = ReaderFontSize::fromConfig(doc);
+            _pageTurnStyle = ReaderFontSize::pageTurnFromKey(doc["pageTurn"] | "standard");
+            const char* fontFamily = doc["fontFamily"] | READER_FONT_FAMILY_DEFAULT;
+            _useOpenSans = strcmp(fontFamily, "openSans") == 0;
+            _showChapter = doc["showChapter"] | true;
+            _showPageNumber = doc["showPageNumber"] | true;
+            _showReadingPercentage = doc["showReadingPercentage"] | true;
+            _rightToLeft = doc["mangaRightToLeft"] | false;
+            _grayPages = doc["grayPages"] | true;
+            _grayZoom = doc["grayZoom"] | false;
+            const char* language = doc["language"] | "en";
+            _language = (strcmp(language, "nl") == 0) ? ReaderLanguage::DUTCH : ReaderLanguage::ENGLISH;
+            _shelfTitle = ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_TITLE);
+        }
+        file.close();
+    }
+    // No config file is fine - just use defaults
+}
+
+// Writes reader preferences while preserving any unknown keys in the config.
+void AppReader::saveSettings() {
+    DynamicJsonDocument doc(768);
+    File existing;
+    if (EbookFS.exists("/reader_config.json")) existing = EbookFS.open("/reader_config.json", "r");
+    else if (SystemFS.exists("/reader_config.json")) existing = SystemFS.open("/reader_config.json", "r");
+    if (existing) {
+        if (deserializeJson(doc, existing)) doc.clear();
+        existing.close();
+    }
+    doc["fontPx"] = _fontPx;
+    doc["fontFamily"] = _useOpenSans ? "openSans" : "native";
+    doc["refreshFrequency"] = _refreshEveryNPages;
+    doc["pageTurn"] = ReaderFontSize::pageTurnKey(_pageTurnStyle);
+    doc["language"] = (_language == ReaderLanguage::DUTCH) ? "nl" : "en";
+    File file = EbookFS.open("/reader_config.json", FILE_WRITE);
+    if (!file) {
+        Serial.println("AppReader: could not save reader settings");
+        return;
+    }
+    serializeJson(doc, file);
+    file.close();
+    Serial.printf("AppReader: saved settings (font %d px %s, turn %s, refresh every %d)\n", _fontPx,
+                  _useOpenSans ? "Open Sans" : "FreeSans", ReaderFontSize::pageTurnKey(_pageTurnStyle),
+                  _refreshEveryNPages);
+}
+
+AppReader::~AppReader() {
+    closeBook(false);
+    if (_epubLoader) delete _epubLoader;
+    if (_textRenderer) delete _textRenderer;
+}
+
+bool AppReader::hasBootResume() {
+    if (!EbookFS.exists(READER_PROGRESS_PATH)) return false;
+
+    File file = EbookFS.open(READER_PROGRESS_PATH, "r");
+    if (!file) return false;
+
+    DynamicJsonDocument doc(2048);
+    DeserializationError error = deserializeJson(doc, file);
+    file.close();
+    if (error) return false;
+
+    String lastBook = doc["lastBook"] | "";
+    if (lastBook.length() == 0 || !doc["resumeOnBoot"]) return false;
+    return EbookFS.exists(lastBook);
+}
+
+void AppReader::resumeSavedBookOnStart() {
+    _resumeSavedBookOnStart = true;
+}
+
+void AppReader::start() {
+    _home = true;
+    BatteryMgr::getInstance().setReaderActive(true);
+
+    // Load persisted reader preferences before drawing the library.
+    loadSettings();
+    _shelfTitle = ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_TITLE);
+    BatteryMgr::getInstance().setSleepMessage(
+        ReaderLanguage::get(_language, ReaderLanguage::WAKE_MESSAGE));
+    if (_textRenderer) {
+        _textRenderer->setFontSize(_fontPx);
+        _textRenderer->setFontFamily(_useOpenSans);
+    }
+
+    _state = VIEW_LIBRARY;
+    _booksScanned = false;
+    _selectedBookIndex = 0; // Start on the first book.
+    _previousBookIndex = -1;
+    _scrollOffset = 0;
+    _libraryFirstDraw = true;
+    _librarySelectionOnlyRedraw = false;
+    _needsRedraw = true;
+    InputMgr::getInstance().setCallback(std::bind(&AppReader::handleInput, this, std::placeholders::_1));
+    InputMgr::getInstance().setTouchCallback(std::bind(&AppReader::handleTouch, this,
+                                                       std::placeholders::_1, std::placeholders::_2));
+
+    if (_resumeSavedBookOnStart) {
+        _resumeSavedBookOnStart = false;
+        if (!openSavedProgress()) {
+            markProgressInactive();
+        }
+    }
+}
+
+void AppReader::stop() {
+    _pageTurnStartedAt = 0;  // a turn not drawn before leaving is not a turn
+    BatteryMgr::getInstance().setReaderActive(false);
+    // Leaving the reader marks the book closed; sleeping keeps it marked to
+    // reopen, as waking restarts the device.
+    closeBook(!_stoppingForSleep);
+    InputMgr::getInstance().clearCallback();
+    InputMgr::getInstance().clearTouchCallback();
+}
+
+void AppReader::stopForSleep() {
+    if (_state == VIEW_READING) saveReadingProgress(true);
+    _stoppingForSleep = true;
+    stop();
+    _stoppingForSleep = false;
+}
+
+const uint8_t* AppReader::getIconImage() { return icon_reader_160x160; }
+
+void AppReader::scanBooks() {
+    // Keep decoded covers for books that are still present. AppReader stays
+    // alive while switching apps, so reopening the library should not decode
+    // the same cover from the SD card again.
+    std::vector<BookEntry> previousBooks = std::move(_books);
+    _books.clear();
+    std::map<String, String> metadata;
+    loadBookMetadata(metadata);
+    bool metadataChanged = false;
+
+    File root = EbookFS.open("/");
+    if(!root || !root.isDirectory()) return;
+    File file = root.openNextFile();
+    while(file){
+        String fileName = normalizedBookName(file.name());
+        // Skip hidden files and folders (names starting with "."), such as the
+        // "._book.epub" files macOS leaves on FAT cards, ".DS_Store" and so on.
+        if (fileName.startsWith(".")) {
+            file.close();
+            file = root.openNextFile();
+            continue;
+        }
+        String fileNameLower = fileName;
+        fileNameLower.toLowerCase();
+        bool pageBook = false;
+#if BOOK32_HAS_PAGE_BOOKS
+        pageBook = PageBook::isPageBookName(fileName);
+#endif
+        if(fileNameLower.endsWith(".epub") || pageBook) {
+            BookEntry entry;
+            entry.path = "/" + fileName;
+            entry.size = static_cast<uint32_t>(file.size());
+            entry.modified = static_cast<uint32_t>(file.getLastWrite());
+            for (const BookEntry& previous : previousBooks) {
+                if (previous.path == entry.path && previous.size == entry.size &&
+                    previous.modified == entry.modified) {
+                    entry.coverAttempted = previous.coverAttempted;
+                    entry.cover = previous.cover;
+                    break;
+                }
+            }
+            auto meta = metadata.find(fileName);
+            String displayTitle = meta != metadata.end() ? meta->second : "";
+            if (displayTitle.length() == 0 && !pageBook) {
+                showLibraryLoading(ReaderLanguage::get(_language, ReaderLanguage::LOADING_BOOKS), 15);
+                EpubLoader loader;
+                String fullPath = "/ebooks/" + fileName;
+                if (loader.open(fullPath.c_str(), false)) {
+                    displayTitle = loader.getTitle();
+                    displayTitle.trim();
+                    loader.close();
+                }
+                if (displayTitle.length() > 0) {
+                    metadata[fileName] = displayTitle;
+                    metadataChanged = true;
+                }
+            }
+            entry.title = titleFromFilename(displayTitle.length() > 0 ? displayTitle : fileName);
+            _books.push_back(entry);
+        }
+        file.close();
+        file = root.openNextFile();
+    }
+    root.close();
+    if (lastItem() < 0) {
+        // No books: keep the settings gear as the only selectable library item.
+        _selectedBookIndex = -1;
+    } else if (_selectedBookIndex >= 0 && bookOfItem(_selectedBookIndex) == -2) {
+        _selectedBookIndex = 0;
+    }
+    _previousBookIndex = _selectedBookIndex;
+    if (metadataChanged) saveBookMetadata(metadata);
+    pruneCoverCache();
+}
+
+void AppReader::showLibraryLoading(const char* status, uint8_t progress) {
+    drawLoadingScreen(ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_TITLE), status, progress, !_libraryLoadingShown);
+    _libraryLoadingShown = true;
+}
+
+bool AppReader::loadCachedCover(BookEntry& book, int width, int height) {
+    File file = EbookFS.open(coverCachePath(book.path), FILE_READ);
+    if (!file) return false;
+    CoverCacheHeader header = {};
+    bool valid = file.read(reinterpret_cast<uint8_t*>(&header), sizeof(header)) == sizeof(header) &&
+                 header.magic == COVER_CACHE_MAGIC && header.version == COVER_CACHE_VERSION &&
+                 header.maxWidth == width && header.maxHeight == height &&
+                 header.bookSize == book.size && header.bookModified == book.modified &&
+                 header.width <= width && header.height <= height;
+    if (valid && header.width > 0 && header.height > 0) {
+        std::shared_ptr<EpubBitmap> cover(new (std::nothrow) EpubBitmap());
+        size_t bytes = static_cast<size_t>((header.width + 7) / 8) * header.height;
+        valid = cover && cover->allocate(header.width, header.height) &&
+                file.read(cover->pixels(), bytes) == bytes;
+        if (valid) book.cover = cover;
+    }
+    file.close();
+    if (valid) book.coverAttempted = true;
+    return valid;
+}
+
+void AppReader::saveCachedCover(const BookEntry& book, int width, int height) {
+    if (!EbookFS.exists(COVER_CACHE_DIR)) EbookFS.mkdir(COVER_CACHE_DIR);
+    File file = EbookFS.open(coverCachePath(book.path), FILE_WRITE);
+    if (!file) return;
+    const bool hasCover = book.cover && book.cover->valid();
+    CoverCacheHeader header = {
+        COVER_CACHE_MAGIC, COVER_CACHE_VERSION,
+        static_cast<uint16_t>(width), static_cast<uint16_t>(height),
+        static_cast<uint16_t>(hasCover ? book.cover->width : 0),
+        static_cast<uint16_t>(hasCover ? book.cover->height : 0),
+        book.size, book.modified
+    };
+    file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
+    if (hasCover) {
+        file.write(const_cast<EpubBitmap&>(*book.cover).pixels(),
+                   static_cast<size_t>(book.cover->stride()) * book.cover->height);
+    }
+    file.close();
+}
+
+void AppReader::pruneCoverCache() {
+    File dir = EbookFS.open(COVER_CACHE_DIR);
+    if (!dir || !dir.isDirectory()) return;
+    std::vector<String> stale;
+    File file = dir.openNextFile();
+    while (file) {
+        String path = String(COVER_CACHE_DIR) + "/" + normalizedBookName(file.name());
+        bool used = false;
+        for (const BookEntry& book : _books) {
+            if (coverCachePath(book.path) == path) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) stale.push_back(path);
+        file.close();
+        file = dir.openNextFile();
+    }
+    dir.close();
+    for (const String& path : stale) EbookFS.remove(path);
+}
+
+void AppReader::drawPlainCover(Book32Display& display, int x, int y, int w, int h, const String& title) {
+    display.fillRect(x, y, w, h, GxEPD_WHITE);
+    display.fillRect(x, y, 6, h, GxEPD_BLACK);         // the spine's cloth
+    // The title on a framed label, a third of the way down.
+    const int labelX = x + 18, labelW = w - 24;
+    std::vector<String> lines = wrapLibraryTitle(display, title, &FreeSans9pt7b, labelW - 10, 4);
+    const int lineH = FreeSans9pt7b.yAdvance - 3;
+    const int labelH = int(lines.size()) * lineH + 14;
+    const int labelY = y + max(10, (h - labelH) / 3);
+    display.drawRoundRect(labelX, labelY, labelW, labelH, 6, GxEPD_BLACK);
+    int baseline = labelY + 7 + lineH - 4;
+    for (const String& line : lines) {
+        const int lineW = textWidthForFont(display, line.c_str(), &FreeSans9pt7b);
+        drawTextWithFont(display, line.c_str(), labelX + (labelW - lineW) / 2, baseline, &FreeSans9pt7b, GxEPD_BLACK);
+        baseline += lineH;
+    }
+    display.drawFastHLine(labelX + 6, y + h - 14, labelW - 12, GxEPD_BLACK);
+}
+
+// Draw the selectable settings (hamburger menu) button in the library header.
+void AppReader::drawSettingsButton(Book32Display& display, bool selected) {
+    const int x = 10, y = 10, w = 48, h = 48;
+    const uint16_t ink = selected ? GxEPD_WHITE : GxEPD_BLACK;
+    if (selected) display.fillRoundRect(x, y, w, h, 8, GxEPD_BLACK);
+    else {
+        display.drawRoundRect(x, y, w, h, 8, GxEPD_BLACK);
+        display.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 7, GxEPD_BLACK);
+    }
+    // Hamburger menu: three horizontal bars.
+    const int cx = x + w / 2, cy = y + h / 2;
+    for (int bar = -1; bar <= 1; ++bar)
+        display.fillRoundRect(cx - 13, cy + bar * 10 - 2, 26, 4, 2, ink);
+}
+
+void AppReader::loadBookCover(BookEntry& book, int width, int height) {
+    if (book.coverAttempted) return;
+    book.coverAttempted = true;
+
+#if BOOK32_HAS_PAGE_BOOKS
+    if (PageBook::isPageBookName(book.path)) {  // The first page is the cover
+        PageBook pages;
+        size_t size = 0;
+        uint8_t* data = pages.open("/ebooks" + book.path) ? pages.readPage(0, size) : nullptr;
+        if (data) {
+            std::shared_ptr<EpubBitmap> cover(new (std::nothrow) EpubBitmap());
+            if (cover && EpubImageDecoder::decode(data, size, width, height, *cover)) book.cover = cover;
+            free(data);
+        }
+        saveCachedCover(book, width, height);
+        return;
+    }
+#endif
+    EpubLoader loader;
+    String fullPath = "/ebooks" + book.path;
+    if (!loader.open(fullPath.c_str(), false)) return;
+    String coverHref = loader.getCoverHref();
+    if (coverHref.length() > 0) {
+        std::shared_ptr<EpubBitmap> cover(new (std::nothrow) EpubBitmap());
+        if (cover && loader.decodeImage(coverHref, width, height, *cover)) book.cover = cover;
+    }
+    loader.close();
+    // Cache "no cover" too, so coverless books aren't reopened every restart.
+    saveCachedCover(book, width, height);
+}
+
+bool AppReader::drawSleepCover(const String& message) {
+    // The book most recently opened, whether or not it is still open.
+    String lastBook;
+    File progress = EbookFS.open(READER_PROGRESS_PATH, "r");
+    if (progress) {
+        DynamicJsonDocument doc(2048);
+        if (!deserializeJson(doc, progress)) lastBook = doc["lastBook"] | "";
+        progress.close();
+    }
+    if (lastBook.length() == 0 || !EbookFS.exists(lastBook)) return false;
+
+    Book32Display& display = DisplayMgr::getInstance().getDisplay();
+    const int screenW = display.width();
+    const int screenH = display.height();
+    // Leave a strip under the cover for the wake message.
+    const int messageStrip = message.length() ? 56 : 0;
+    const int margin = 12;
+    const int maxW = screenW - 2 * margin;
+    const int maxH = screenH - 2 * margin - messageStrip;
+
+    EpubBitmap cover;
+    bool decoded = false;
+#if BOOK32_HAS_PAGE_BOOKS
+    if (PageBook::isPageBookName(lastBook)) {
+        PageBook pages;
+        size_t size = 0;
+        uint8_t* data = pages.open("/ebooks" + lastBook) ? pages.readPage(0, size) : nullptr;
+        if (data) {
+            decoded = EpubImageDecoder::decode(data, size, maxW, maxH, cover, EpubImageQuality::Cover);
+            free(data);
+        }
+    } else
+#endif
+    {
+        EpubLoader loader;
+        String fullPath = "/ebooks" + lastBook;
+        if (!loader.open(fullPath.c_str(), false)) return false;
+        String coverHref = loader.getCoverHref();
+        decoded = coverHref.length() &&
+                  loader.decodeImage(coverHref, maxW, maxH, cover, EpubImageQuality::Cover);
+        loader.close();
+    }
+    if (!decoded || !cover.valid()) return false;
+
+    const int coverX = (screenW - cover.width) / 2;
+    const int coverY = margin + (maxH - cover.height) / 2;
+    // Every board shows the cover in true gray, each display mapping it to
+    // its own tones. The Sticky and Book32 pulse it in over the white area
+    // after the message is up; the LILYGO composes one 16-level frame.
+    auto drawMessage = [&]() {
+        if (!messageStrip) return;
+        display.setFont(&FreeSans12pt7b);
+        display.setTextColor(GxEPD_BLACK);
+        int16_t bx, by;
+        uint16_t bw, bh;
+        display.getTextBounds(message.c_str(), 0, 0, &bx, &by, &bw, &bh);
+        display.setCursor((screenW - bw) / 2 - bx, screenH - margin - messageStrip / 2 + bh / 2 - (bh + by));
+        display.print(message);
+    };
+    bool grayShown = false;
+    if (cover.gray()) {
+#if BOOK32_PARALLEL_EPD
+        display.setFullWindow();
+        display.fillScreen(GxEPD_WHITE);
+        drawMessage();
+#else
+        display.setFullWindow();
+        display.firstPage();
+        do {
+            display.fillScreen(GxEPD_WHITE);
+            drawMessage();
+        } while (display.nextPage());
+#endif
+        grayShown = display.drawGrayCover(cover.gray(), coverX, coverY, cover.width, cover.height);
+    }
+    if (!grayShown) {
+        // The dithered cover.
+        display.setFullWindow();
+        display.firstPage();
+        do {
+            display.fillScreen(GxEPD_WHITE);
+            cover.draw(display, coverX, coverY);
+            drawMessage();
+        } while (display.nextPage());
+    }
+    Serial.printf("Sleep cover: %s (%dx%d%s)\n", lastBook.c_str(), cover.width, cover.height,
+                  grayShown ? ", grayscale" : "");
+    return true;
+}
+
+void AppReader::handleInput(InputAction action) {
+    if (action == INPUT_NONE) return;
+
+    // KEY2 short press returns to the library (bookshelf); a long press (250 ms
+    // or more) opens Settings from anywhere.
+    if (action == INPUT_SETTINGS) {
+        if (_state == VIEW_READING) closeBook();
+        if (_state != VIEW_SETTINGS) openSettings();
+        return;
+    }
+    if (action == INPUT_HOME || action == INPUT_BACK) {
+        if (_state == VIEW_READING) backToLibrary();
+        else if (_state == VIEW_SETTINGS) {
+            _state = VIEW_LIBRARY;
+            _libraryFirstDraw = true;
+            _needsRedraw = true;
+        }
+        return;
+    }
+
+    if (_state == VIEW_LIBRARY) {
+        const int maxIndex = lastItem();
+        if (action == INPUT_NEXT || action == INPUT_PREV) {
+            _previousBookIndex = _selectedBookIndex;
+            if (action == INPUT_NEXT) {
+                _selectedBookIndex = (maxIndex < 0) ? -1 : (_selectedBookIndex >= maxIndex ? 0 : _selectedBookIndex + 1);
+            } else {
+                _selectedBookIndex = (maxIndex < 0) ? -1 : (_selectedBookIndex <= 0 ? maxIndex : _selectedBookIndex - 1);
+            }
+            _librarySelectionOnlyRedraw = _booksScanned;
+            _needsRedraw = true;
+        } else if (action == INPUT_SELECT) {
+            SoundMgr::getInstance().beep();
+            if (_selectedBookIndex < 0) openSettings();
+            else if (_selectedBookIndex < static_cast<int>(_books.size()))
+                openBook(_books[_selectedBookIndex].path.c_str());
+        }
+        return;
+    }
+
+    if (_state == VIEW_SETTINGS) {
+        constexpr int SETTINGS_ROWS = 6;
+        if (action == INPUT_NEXT || action == INPUT_PREV) {
+            _settingsSelection += action == INPUT_NEXT ? 1 : -1;
+            if (_settingsSelection < 0) _settingsSelection = SETTINGS_ROWS - 1;
+            if (_settingsSelection >= SETTINGS_ROWS) _settingsSelection = 0;
+            _needsRedraw = true;
+        } else if (action == INPUT_SELECT) {
+            if (_settingsSelection == SETTINGS_ROWS - 1) {
+                _state = VIEW_LIBRARY;
+                _libraryFirstDraw = true;
+                _needsRedraw = true;
+            } else {
+                changeSetting();
+            }
+        }
+        return;
+    }
+
+    if (_state == VIEW_READING) {
+        _pageTurnStartedAt = millis();
+#if BOOK32_HAS_PAGE_BOOKS
+        if (_pageBook) {  // CBZ / converted PDF: KEY3 next, KEY1 previous, long KEY3 zoom
+            if (action == INPUT_NEXT) stepPageBook(true);
+            else if (action == INPUT_PREV) stepPageBook(false);
+            else if (action == INPUT_SELECT) togglePageZoom();
+            return;
+        }
+#endif
+        if (action == INPUT_NEXT) nextPage();
+        else if (action == INPUT_PREV) prevPage();
+        else if (action == INPUT_SELECT) backToLibrary();
+    }
+}
+
+void AppReader::openSettings() {
+    _settingsSelection = 0;
+    _settingsFirstDraw = true;
+    _state = VIEW_SETTINGS;
+    _needsRedraw = true;
+}
+
+void AppReader::changeSetting() {
+    switch (_settingsSelection) {
+    case 0: // Language
+        _language = (_language == ReaderLanguage::ENGLISH) ? ReaderLanguage::DUTCH : ReaderLanguage::ENGLISH;
+        _shelfTitle = ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_TITLE);
+        BatteryMgr::getInstance().setSleepMessage(
+            ReaderLanguage::get(_language, ReaderLanguage::WAKE_MESSAGE));
+        saveSettings();
+        _libraryFirstDraw = true;
+        break;
+    case 1: { // Portrait / portrait 180 degrees
+        DisplayMgr& manager = DisplayMgr::getInstance();
+        manager.setRotation(manager.getRotation() == 3 ? 1 : 3);
+        break;
+    }
+    case 2: // Font family
+        _useOpenSans = !_useOpenSans;
+        if (_textRenderer) _textRenderer->setFontFamily(_useOpenSans);
+        saveSettings();
+        break;
+    case 3: { // Font size, cycles through readable increments
+        const int sizes[] = {16, 18, 20, 22, 24, 26, 28, 30, 32};
+        int next = sizes[0];
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+            if (_fontPx < sizes[i]) { next = sizes[i]; break; }
+            if (i == (sizeof(sizes) / sizeof(sizes[0])) - 1) next = sizes[0];
+        }
+        applyFontSize(next);
+        saveSettings();
+        break;
+    }
+    case 4: { // Sleep timeout, 0 means disabled
+        const int options[] = {0, 1, 5, 10, 15, 30, 60};
+        const int current = BatteryMgr::getInstance().sleepTimeoutMinutes();
+        int next = options[0];
+        bool found = false;
+        for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); ++i) {
+            if (options[i] == current) {
+                next = options[(i + 1) % (sizeof(options) / sizeof(options[0]))];
+                found = true;
+                break;
+            }
+        }
+        if (!found) next = 10;
+        BatteryMgr::getInstance().setSleepTimeoutMinutes(next);
+        break;
+    }
+    default:
+        break;
+    }
+    SoundMgr::getInstance().beep();
+    _needsRedraw = true;
+}
+
+void AppReader::backToLibrary() {
+    closeBook();
+    _state = VIEW_LIBRARY;
+    _libraryFirstDraw = true;
+    _librarySelectionOnlyRedraw = false;
+    _needsRedraw = true;
+}
+
+void AppReader::handleTouch(uint16_t x, uint16_t y) {
+    if (_state == VIEW_READING) {
+        _pageTurnStartedAt = millis();
+#if BOOK32_HAS_PAGE_BOOKS && BOOK32_HAS_TOUCH
+        if (_pageBook) {
+            pageBookTouch(x, y);
+            return;
+        }
+#endif
+#if BOOK32_HAS_TOUCH
+        if (_menuOpen) {
+            menuTouch(x, y);
+            return;
+        }
+#endif
+        // Invisible page-turn zones cover the outer thirds of the page; the
+        // middle opens the menu.
+        if (x < SCREEN_WIDTH / 3) prevPage();
+        else if (x >= (SCREEN_WIDTH * 2) / 3) nextPage();
+#if BOOK32_HAS_TOUCH
+        else openMenu();
+#endif
+        return;
+    }
+
+    const Bookcase shelf(SCREEN_WIDTH, SCREEN_HEIGHT);
+    if (shelf.buttonHit(x, y)) {
+        openSettings();
+        return;
+    }
+    if (shelf.footer().contains(x, y)) {  // Prev and Next
+        const int page = _scrollOffset / max(1, _libraryPageSize);
+        if (x < SCREEN_WIDTH / 3) showLibraryPage(page - 1);
+        else if (x >= (SCREEN_WIDTH * 2) / 3) showLibraryPage(page + 1);
+        return;
+    }
+    const int slot = shelf.slotAt(x, y);
+    const int item = slot < 0 ? -1 : _scrollOffset + slot;
+    const int book = bookOfItem(item);
+    if (book == -2) return;
+    _selectedBookIndex = item;
+    if (book < 0) return;
+    SoundMgr::getInstance().beep();
+    openBook(_books[book].path);
+}
+
+int AppReader::libraryPages() const {
+    return max(1, (static_cast<int>(_books.size()) + LIBRARY_PER_PAGE - 1) / LIBRARY_PER_PAGE);
+}
+
+int AppReader::bookOfItem(int item) const {
+    return (item >= 0 && item < static_cast<int>(_books.size())) ? item : -2;
+}
+
+int AppReader::lastItem() const {
+    return static_cast<int>(_books.size()) - 1;
+}
+
+void AppReader::showLibraryPage(int page) {
+    const int pageSize = LIBRARY_PER_PAGE;
+    if (page < 0 || page >= libraryPages() || lastItem() < 0) return;
+    SoundMgr::getInstance().beep();
+    _previousBookIndex = _selectedBookIndex;
+    _selectedBookIndex = page * pageSize;  // The selection moves to the page's first book
+    _scrollOffset = page * pageSize;
+    _librarySelectionOnlyRedraw = false;
+    _needsRedraw = true;
+}
+
+void AppReader::calculateTotalPages() {
+    _totalBookPages = 0;
+    _chapterPageCounts.clear();
+    for (int i = 0; i < _epubLoader->getChapterCount(); i++) {
+        std::vector<ContentNode> richContent = _epubLoader->getChapterContentRich(i);
+        std::vector<String> pages;
+        if(richContent.size() > 0) pages = _textRenderer->paginateRich(richContent);
+        else pages = _textRenderer->paginate(_epubLoader->getChapterContent(i));
+        _chapterPageCounts.push_back(pages.size());
+        _totalBookPages += pages.size();
+    }
+}
+
+int AppReader::getGlobalPageNumber() {
+    int page = 0;
+    if (_chapterPageCounts.size() > (size_t)_currentChapter) {
+        for (int i = 0; i < _currentChapter; i++) page += _chapterPageCounts[i];
+    }
+    return page + _pageHistory.size() + 1;
+}
+
+bool AppReader::openBook(const String& path, bool restoreProgress) {
+    String fullPath = "/ebooks" + path;
+    drawLoadingScreen(ReaderLanguage::get(_language, ReaderLanguage::OPENING_BOOK), ReaderLanguage::get(_language, ReaderLanguage::INDEXING_CHAPTERS), 15, _libraryFirstDraw);
+    closeBook(false);
+    _currentBookPath = path;
+    _currentBookFingerprint = fingerprintBook(path, _currentBookSize);
+#if BOOK32_HAS_PAGE_BOOKS
+    if (PageBook::isPageBookName(path)) return openPageBook(path, restoreProgress);
+#endif
+    _epubLoader = new EpubLoader();
+    if (!_epubLoader->open(fullPath.c_str())) {
+        delete _epubLoader;
+        _epubLoader = nullptr;
+        _currentBookPath = "";
+        _currentBookSize = 0;
+        _currentBookFingerprint = 0;
+        _state = VIEW_LIBRARY;
+        _libraryFirstDraw = true;
+        _needsRedraw = true;
+        return false;
+    }
+    drawLoadingScreen(ReaderLanguage::get(_language, ReaderLanguage::OPENING_BOOK), ReaderLanguage::get(_language, ReaderLanguage::LOADING_CONTENT), 70, false);
+    if (!_textRenderer) {
+        DisplayMgr& dispMgr = DisplayMgr::getInstance();
+        Book32Display& display = dispMgr.getDisplay();
+        _textRenderer = new TextRenderer(display.width(), display.height(), _fontPx, _useOpenSans);
+    }
+    _textRenderer->setImageSource(_epubLoader);
+    _textRenderer->setFontSize(_fontPx);  // Honor the current reading size
+    _textRenderer->setFontFamily(_useOpenSans);
+
+    Serial.printf("TextRenderer: Using %s fonts\n", _useOpenSans ? "Open Sans" : "native FreeSans");
+
+    _textRenderer->calculateDimensions();
+    resetPageCacheForLayout();
+
+    // calculateTotalPages(); // DISABLING: This takes forever on large books
+    _totalBookPages = 0; // Show simplified pagination for now
+    _globalPageNumber = 1; // Start at page 1
+    _currentPageRenderValid = false;
+    
+    int restoreChapter = 0;
+    PagePointer restorePointer = {0, 0};
+    int restorePage = 1;
+    uint32_t restoreVisibleOffset = 0;
+    bool hasVisibleOffset = false;
+    bool restored = restoreProgress && loadBookProgress(path, restoreChapter, restorePointer, restorePage,
+                                                        restoreVisibleOffset, hasVisibleOffset);
+
+    drawLoadingScreen(ReaderLanguage::get(_language, ReaderLanguage::OPENING_BOOK),
+                       ReaderLanguage::get(_language, restored ? ReaderLanguage::RESTORING_PAGE : ReaderLanguage::LAYING_OUT_PAGE),
+                       88, false);
+    loadChapter(restored ? restoreChapter : 0);
+    if (restored && restoreChapter == _currentChapter) {
+        if (hasVisibleOffset) {
+            _currentPagePointer = ReaderPosition::fromVisibleOffset(_currentRichContent, restoreVisibleOffset);
+            _globalPageNumber = max(1, restorePage);
+            _currentPageRenderValid = false;
+        } else {
+            int maxNode = (int)_currentRichContent.size();
+            if (restorePointer.nodeIndex >= 0 && restorePointer.nodeIndex <= maxNode && restorePointer.charOffset >= 0) {
+                _currentPagePointer = restorePointer;
+                _globalPageNumber = max(1, restorePage);
+                _currentPageRenderValid = false;
+            }
+        }
+        rebuildPageHistory();
+        rememberCurrentPage();
+    }
+
+    _state = VIEW_READING;
+    _readingFirstDraw = true;
+    saveReadingProgress(true);
+    _needsRedraw = true;
+    return true;
+}
+
+bool AppReader::openSavedProgress() {
+    if (!EbookFS.exists(READER_PROGRESS_PATH)) return false;
+
+    File file = EbookFS.open(READER_PROGRESS_PATH, "r");
+    if (!file) return false;
+
+    DynamicJsonDocument doc(2048);
+    DeserializationError error = deserializeJson(doc, file);
+    file.close();
+    if (error) return false;
+
+    String lastBook = doc["lastBook"] | "";
+    if (lastBook.length() == 0 || !EbookFS.exists(lastBook)) return false;
+
+    return openBook(lastBook, true);
+}
+
+bool AppReader::loadBookProgress(const String& path, int& chapter, PagePointer& pointer, int& globalPage,
+                                 uint32_t& visibleOffset, bool& hasVisibleOffset) {
+    if (!EbookFS.exists(READER_PROGRESS_PATH)) return false;
+
+    File file = EbookFS.open(READER_PROGRESS_PATH, "r");
+    if (!file) return false;
+
+    DynamicJsonDocument doc(4096);
+    DeserializationError error = deserializeJson(doc, file);
+    file.close();
+    if (error) return false;
+
+    JsonObject books = doc["books"].as<JsonObject>();
+    if (books.isNull() || !books.containsKey(path)) return false;
+
+    JsonObject saved = books[path];
+    if (saved.containsKey("bookFingerprint") && saved["bookFingerprint"].as<uint32_t>() != _currentBookFingerprint) {
+        return false;
+    }
+    chapter = saved["chapter"] | 0;
+    pointer.nodeIndex = saved["nodeIndex"] | 0;
+    pointer.charOffset = saved["charOffset"] | 0;
+    globalPage = saved["globalPage"] | 1;
+    hasVisibleOffset = saved.containsKey("visibleOffset") && (saved["positionVersion"] | 0) >= 3;
+    visibleOffset = saved["visibleOffset"] | 0;
+    return true;
+}
+
+int AppReader::loadPageProgress(const String& path) {
+    File file = EbookFS.open(READER_PROGRESS_PATH, "r");
+    if (!file) return 0;
+    DynamicJsonDocument doc(4096);
+    const bool parsed = !deserializeJson(doc, file);
+    file.close();
+    if (!parsed) return 0;
+    JsonObject saved = doc["books"][path];
+    if (saved.isNull() || (saved.containsKey("bookFingerprint") &&
+                           saved["bookFingerprint"].as<uint32_t>() != _currentBookFingerprint)) return 0;
+    return saved["pageIndex"] | 0;
+}
+
+void AppReader::queueProgressSave() {
+    _progressSavePending = true;
+    _lastPageTurnAt = millis();
+}
+
+void AppReader::saveReadingProgress(bool resumeOnBoot) {
+    _progressSavePending = false;
+    if (_currentBookPath.length() == 0 || _state != VIEW_READING) return;
+
+    DynamicJsonDocument doc(4096);
+    if (EbookFS.exists(READER_PROGRESS_PATH)) {
+        File existing = EbookFS.open(READER_PROGRESS_PATH, "r");
+        if (existing) {
+            deserializeJson(doc, existing);
+            existing.close();
+        }
+    }
+
+    doc["lastBook"] = _currentBookPath;
+    doc["resumeOnBoot"] = resumeOnBoot;
+    JsonObject books = doc["books"].is<JsonObject>() ? doc["books"].as<JsonObject>() : doc.createNestedObject("books");
+    JsonObject saved = books[_currentBookPath].is<JsonObject>() ? books[_currentBookPath].as<JsonObject>() : books.createNestedObject(_currentBookPath);
+#if BOOK32_HAS_PAGE_BOOKS
+    if (_pageBook) {
+        saved["pageIndex"] = _pageIndex;
+        saved["pageCount"] = _pageBook->pageCount();
+        saved["chapter"] = 0;
+        saved["bookFingerprint"] = _currentBookFingerprint;
+        saved["globalPage"] = _pageIndex + 1;
+        saved["updatedAt"] = millis();
+    } else {
+#endif
+    saved["chapter"] = _currentChapter;
+    saved["nodeIndex"] = _currentPagePointer.nodeIndex;
+    saved["charOffset"] = _currentPagePointer.charOffset;
+    saved["visibleOffset"] = currentVisibleOffset();
+    saved["positionVersion"] = 3;
+    saved["bookFingerprint"] = _currentBookFingerprint;
+    saved["globalPage"] = _globalPageNumber;
+    saved["updatedAt"] = millis();
+#if BOOK32_HAS_PAGE_BOOKS
+    }
+#endif
+
+    File file = EbookFS.open(READER_PROGRESS_PATH, FILE_WRITE);
+    if (file) {
+        serializeJson(doc, file);
+        file.close();
+    } else {
+        Serial.println("AppReader: Failed to save reading progress");
+    }
+}
+
+void AppReader::markProgressInactive() {
+    if (!EbookFS.exists(READER_PROGRESS_PATH)) return;
+
+    File file = EbookFS.open(READER_PROGRESS_PATH, "r");
+    if (!file) return;
+
+    DynamicJsonDocument doc(4096);
+    DeserializationError error = deserializeJson(doc, file);
+    file.close();
+    if (error) return;
+
+    doc["resumeOnBoot"] = false;
+    File out = EbookFS.open(READER_PROGRESS_PATH, FILE_WRITE);
+    if (out) {
+        serializeJson(doc, out);
+        out.close();
+    }
+}
+
+void AppReader::closeBook(bool markInactive) {
+    if (markInactive && _state == VIEW_READING) {
+        saveReadingProgress(false);
+    } else if (_progressSavePending && _state == VIEW_READING) {
+        saveReadingProgress(true);
+    }
+    _progressSavePending = false;
+    if (_epubLoader) { _epubLoader->close(); delete _epubLoader; _epubLoader = nullptr; }
+    if (_textRenderer) { delete _textRenderer; _textRenderer = nullptr; }
+    _menuOpen = false;
+    _turnDirection = 0;
+    ReaderFonts::release();
+#if BOOK32_HAS_PAGE_BOOKS
+    closePageBook();
+#endif
+    _pageHistory.clear(); _chapterPageCounts.clear(); _totalBookPages = 0;
+    _currentRichContent.clear();
+    _currentBookPath = "";
+    _currentBookSize = 0;
+    _currentBookFingerprint = 0;
+    _pageCache.clearMemory();
+    _currentPageRenderValid = false;
+}
+
+void AppReader::loadChapter(int chapterIndex) {
+    if (!_epubLoader) return;
+    if (chapterIndex < 0 || chapterIndex >= _epubLoader->getChapterCount()) return;
+    
+    int originalIndex = chapterIndex;
+    while (chapterIndex < _epubLoader->getChapterCount()) {
+        _currentChapter = chapterIndex;
+        _pageHistory.clear();
+        _currentPagePointer = {0, 0};
+        _currentPageRenderValid = false;
+        
+        _currentRichContent = _epubLoader->getChapterContentRich(chapterIndex);
+        if (_currentRichContent.size() > 0) {
+            if (_textRenderer) _textRenderer->clearCache();
+            rememberCurrentPage();
+            rebuildPageHistory();
+            _needsRedraw = true;
+            return;
+        }
+        chapterIndex++;
+    }
+    _currentChapter = originalIndex;
+    _currentPageRenderValid = false;
+    if (_textRenderer) _textRenderer->clearCache();
+    _needsRedraw = true;
+}
+
+void AppReader::nextPage() {
+    if (!_textRenderer) return;
+    _turnDirection = 1;
+
+    RenderResult result = _currentPageRender;
+    if (!_currentPageRenderValid) {
+        DisplayMgr& dispMgr = DisplayMgr::getInstance();
+        Book32Display& display = dispMgr.getDisplay();
+        int currentPageNum = _pageHistory.size();
+        result = _textRenderer->renderRichPageDynamic(display, _currentRichContent,
+                                                      _currentPagePointer.nodeIndex,
+                                                      _currentPagePointer.charOffset,
+                                                      currentPageNum, 0, false);
+    }
+    
+    if (result.pageFull) {
+        // Save current position to history before advancing
+        rememberCurrentPage();
+        _pageHistory.push_back(_currentPagePointer);
+        
+        // Continue from the exact node/character where rendering stopped.
+        _currentPagePointer.nodeIndex = result.nextNodeIndex;
+        _currentPagePointer.charOffset = result.nextCharOffset;
+        rememberCurrentPage();
+        
+        // Increment global page counter
+        _globalPageNumber++;
+        
+        // Clear cache since we're moving to a new page
+        _textRenderer->clearCache();
+        _currentPageRenderValid = false;
+        queueProgressSave();
+        _needsRedraw = true;
+    } else {
+        // End of chapter - advance to next
+        if (_currentChapter < _epubLoader->getChapterCount() - 1) {
+            rememberCurrentPage();
+            _pageCache.markChapterComplete(static_cast<uint16_t>(_currentChapter));
+            // Save current chapter state to history
+            _pageHistory.push_back(_currentPagePointer);
+            _globalPageNumber++; // Next page in next chapter
+            loadChapter(_currentChapter + 1);
+            queueProgressSave();
+        }
+        // If at end of book, do nothing
+    }
+}
+
+void AppReader::prevPage() {
+    _turnDirection = -1;
+    if (!_pageHistory.empty()) {
+        _currentPagePointer = _pageHistory.back();
+        _pageHistory.pop_back();
+        if (_globalPageNumber > 1) _globalPageNumber--; // Decrement global page counter
+        if (_textRenderer) _textRenderer->clearCache();
+        _currentPageRenderValid = false;
+        queueProgressSave();
+        _needsRedraw = true;
+    } else {
+        // Go to previous chapter
+        if (_currentChapter > 0) {
+            // NOTE: Going to the "last page" of the previous chapter is tricky
+            // because we don't know where it starts without rendering it.
+            // For now, we go to the start of the previous chapter.
+            if (_globalPageNumber > 1) _globalPageNumber--; // Decrement for prev chapter
+            _currentPageRenderValid = false;
+            prevChapter();
+            queueProgressSave();
+        }
+    }
+}
+
+void AppReader::nextChapter() {
+    if (!_epubLoader) return;
+    if (_currentChapter < _epubLoader->getChapterCount() - 1) loadChapter(_currentChapter + 1);
+}
+
+void AppReader::prevChapter() {
+    if (!_epubLoader) return;
+    if (_currentChapter > 0) {
+        int tryChapter = _currentChapter - 1;
+        while (tryChapter >= 0) {
+            std::vector<ContentNode> content = _epubLoader->getChapterContentRich(tryChapter);
+            if (!content.empty()) {
+                _currentChapter = tryChapter;
+                _currentRichContent = std::move(content);
+                _currentPagePointer = {0, 0};
+                _pageHistory.clear();
+                if (_textRenderer) _textRenderer->clearCache();
+
+                if (_pageCache.isChapterComplete(static_cast<uint16_t>(tryChapter))) {
+                    std::vector<uint32_t> pages = _pageCache.pagesForChapter(static_cast<uint16_t>(tryChapter));
+                    if (!pages.empty()) {
+                        _currentPagePointer = ReaderPosition::fromVisibleOffset(_currentRichContent, pages.back());
+                    }
+                }
+                rebuildPageHistory();
+                rememberCurrentPage();
+                _currentPageRenderValid = false;
+                _needsRedraw = true;
+                return;
+            }
+            tryChapter--;
+        }
+    }
+}
+
+void AppReader::draw() {
+    if (!_needsRedraw) return;
+    _needsRedraw = false;
+    if (_state == VIEW_LIBRARY) drawLibrary();
+    else if (_state == VIEW_SETTINGS) drawSettings();
+#if BOOK32_HAS_PAGE_BOOKS
+    else if (_pageBook) drawPageBook(false);
+#endif
+#if BOOK32_HAS_TOUCH
+    else if (_menuOpen) drawMenu();
+#endif
+    else drawReading();
+}
+
+void AppReader::drawLoadingScreen(const char* title, const char* status, uint8_t progress, bool fullRefresh) {
+    Book32Display& display = DisplayMgr::getInstance().getDisplay();
+    FontMgr& fontMgr = FontMgr::getInstance();
+    const int barWidth = display.width() - 100;
+    const int barHeight = 28;
+    const int barX = 50;
+    const int barY = display.height() / 2;
+    const int fillWidth = ((barWidth - 4) * constrain(progress, 0, 100)) / 100;
+
+    if (fullRefresh) display.setFullWindow();
+    else display.setPartialWindow(0, 0, display.width(), display.height());
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+        fontMgr.drawTextCentered(display, title, barY - 72, FONT_SIZE_TITLE, GxEPD_BLACK);
+        fontMgr.drawTextCentered(display, status, barY - 32, FONT_SIZE_BODY, GxEPD_BLACK);
+        display.drawRoundRect(barX, barY, barWidth, barHeight, 7, GxEPD_BLACK);
+        display.drawRoundRect(barX + 2, barY + 2, barWidth - 4, barHeight - 4, 5, GxEPD_BLACK);
+        if (fillWidth > 0) display.fillRoundRect(barX + 2, barY + 2, fillWidth, barHeight - 4, 5, GxEPD_BLACK);
+        char percentText[8];
+        snprintf(percentText, sizeof(percentText), "%u%%", static_cast<unsigned>(progress));
+        fontMgr.drawTextCentered(display, percentText, barY + 72, FONT_SIZE_SUBTITLE, GxEPD_BLACK);
+    } while (display.nextPage());
+}
+
+// A shelf plank: a solid top edge over a 50% wood-grain band.
+void AppReader::drawLibrary() {
+    const bool initialLoad = !_booksScanned;
+    const unsigned long libraryStartedAt = millis();
+    if (initialLoad) {
+        // Listing the folder and reading cached titles/covers is quick, so the
+        // loading screen only appears once a new book actually needs work.
+        _libraryLoadingShown = false;
+        scanBooks();
+        _booksScanned = true;
+    }
+    DisplayMgr& dispMgr = DisplayMgr::getInstance();
+    Book32Display& display = dispMgr.getDisplay();
+    FontMgr& fontMgr = FontMgr::getInstance();
+    const Bookcase shelf(display.width(), display.height());
+    const int screenW = display.width(), screenH = display.height();
+
+    // The library shows a bookcase of books at a time: the one holding the
+    // selection, or the one chosen with the Prev and Next buttons.
+    static_assert(Bookcase::PER_PAGE == LIBRARY_PER_PAGE, "one bookcase per library page");
+    const int perPage = Bookcase::PER_PAGE;
+    _libraryPageSize = perPage;
+    const int pageCount = libraryPages();
+    int previousScrollOffset = _scrollOffset;
+    if (_selectedBookIndex >= 0) _scrollOffset = (_selectedBookIndex / perPage) * perPage;
+    _scrollOffset = constrain(_scrollOffset, 0, (pageCount - 1) * perPage);
+    if (_scrollOffset != previousScrollOffset) _librarySelectionOnlyRedraw = false;
+
+    const int lastVisibleItem = _scrollOffset + perPage;  // empty places are skipped
+    bool coversNeedLoading = false;
+    for (int item = _scrollOffset; item < lastVisibleItem; item++) {
+        const int index = bookOfItem(item);
+        if (index >= 0 && !_books[index].coverAttempted &&
+            !loadCachedCover(_books[index], LIBRARY_COVER_WIDTH, LIBRARY_COVER_HEIGHT)) {
+            coversNeedLoading = true;
+        }
+    }
+    if (initialLoad && coversNeedLoading) {
+        showLibraryLoading(ReaderLanguage::get(_language, ReaderLanguage::LOADING_COVERS), 60);
+    }
+    for (int item = _scrollOffset; item < lastVisibleItem; item++) {
+        const int index = bookOfItem(item);
+        if (index >= 0) loadBookCover(_books[index], LIBRARY_COVER_WIDTH, LIBRARY_COVER_HEIGHT);
+    }
+    // A loading screen already gave the panel a clean full refresh.
+    if (initialLoad && _libraryLoadingShown) _libraryFirstDraw = false;
+    if (initialLoad) {
+        Serial.printf("AppReader: library ready in %lums (%u books, loading screen %s)\n",
+                      millis() - libraryStartedAt, static_cast<unsigned>(_books.size()),
+                      _libraryLoadingShown ? "shown" : "skipped");
+    }
+
+    auto selectionRect = [&](int index) {
+        if (index < 0) return shelf.button(false);
+        const int slot = index - _scrollOffset;
+        return slot >= 0 && slot < perPage ? shelf.cell(slot) : LibraryRect{0, 0, 0, 0};
+    };
+
+    // Entering the library replaces an unrelated screen, so it needs the full
+    // waveform. Partial refresh is reserved for subsequent changes.
+    if (_libraryFirstDraw) {
+        display.setFullWindow();
+        _libraryFirstDraw = false;
+    } else if (_librarySelectionOnlyRedraw) {
+        LibraryRect dirty = unionLibraryRect(selectionRect(_previousBookIndex), selectionRect(_selectedBookIndex));
+        dirty.x = max(0, dirty.x);
+        dirty.y = max(0, dirty.y);
+        if (dirty.x + dirty.w > screenW) dirty.w = screenW - dirty.x;
+        if (dirty.y + dirty.h > screenH) dirty.h = screenH - dirty.y;
+        display.setPartialWindow(dirty.x, dirty.y, dirty.w, dirty.h);
+    } else if (_libraryFooterOnly && !_libraryHeaderOnly) {
+        const LibraryRect footer = shelf.footer();
+        display.setPartialWindow(footer.x, footer.y, footer.w, footer.h);
+    } else if (_libraryHeaderOnly && !_libraryFooterOnly) {
+        display.setPartialWindow(0, 0, screenW, Bookcase::HEADER_H);
+    } else {
+        display.setPartialWindow(0, 0, screenW, screenH);
+    }
+    _librarySelectionOnlyRedraw = false;
+    _libraryFooterOnly = false;
+    _libraryHeaderOnly = false;
+    _shownBattery = BatteryMgr::getInstance().getStatus().percentage;
+
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+
+        // === Header: selectable settings gear, library title and book count ===
+        const int titleX = 76;
+        {
+            // Long names step down a size, then lose letters, to fit.
+            const int maxW = screenW - titleX - 120;  // room for the battery at top right
+            int size = FONT_SIZE_TITLE;
+            String title = _shelfTitle;
+            if (fontMgr.getTextWidth(title.c_str(), size) > maxW) size = FONT_SIZE_BODY;
+            for (int cut = 1; fontMgr.getTextWidth(title.c_str(), size) > maxW && cut < int(_shelfTitle.length()); ++cut)
+                title = _shelfTitle.substring(0, _shelfTitle.length() - cut) + "...";
+            fontMgr.drawText(display, title.c_str(), titleX, size == FONT_SIZE_TITLE ? 36 : 34, size, GxEPD_BLACK);
+        }
+        char countText[24];
+        snprintf(countText, sizeof(countText), "%d %s", (int)_books.size(),
+                 ReaderLanguage::get(_language, _books.size() == 1 ? ReaderLanguage::BOOK_SINGULAR
+                                                                  : ReaderLanguage::BOOK_PLURAL));
+        fontMgr.drawText(display, countText, titleX + 2, 60, FONT_SIZE_SMALL, GxEPD_BLACK);
+        drawSettingsButton(display, _selectedBookIndex == -1 && !BOOK32_HAS_TOUCH);
+        HomeFooter::drawBatteryRight(display, screenW - 14, 38);
+
+        // === The shelves: a rounded plank under each row of books ===
+        for (int row = 0; row < Bookcase::ROWS; ++row)
+            ShelfArt::drawPlank(display, shelf.plankX(), shelf.plankY(row), shelf.plankW(), shelf.unit);
+
+        if (_books.empty()) {
+            const int y = shelf.plankY(0) - 70;
+            const char* empty = ReaderLanguage::get(_language, ReaderLanguage::EMPTY_LIBRARY);
+            drawTextWithFont(display, empty, (screenW - textWidthForFont(display, empty, &FreeSansBold12pt7b)) / 2, y,
+                             &FreeSansBold12pt7b, GxEPD_BLACK);
+            fontMgr.drawTextCentered(display, ReaderLanguage::get(_language, ReaderLanguage::EMPTY_LIBRARY_HINT),
+                                     y + 34, FONT_SIZE_SMALL, GxEPD_BLACK);
+        }
+
+        // === Books standing on the shelves, each title on the plank under
+        // it. Without touch, the selected book's title is a white pill. ===
+        const int plankFront = ShelfArt::plankFront(shelf.unit);
+        const int titleLineH = 18;
+        auto drawTitle = [&](const LibraryRect& cell, int plankY, const String& title, bool selected) {
+            const GFXfont* font = selected ? &FreeSansBold9pt7b : &FreeSans9pt7b;
+            std::vector<String> lines = wrapLibraryTitle(display, title, font, cell.w - 16, 2);
+            if (selected) {
+                int widest = 0;
+                for (const String& line : lines) widest = max(widest, textWidthForFont(display, line.c_str(), font));
+                display.fillRoundRect(cell.x + (cell.w - widest) / 2 - 8, plankY + 5, widest + 16, plankFront - 10, 8,
+                                      GxEPD_WHITE);
+            }
+            int baseline = plankY + (plankFront - int(lines.size()) * titleLineH) / 2 + 13;
+            for (const String& line : lines) {
+                const int lineW = textWidthForFont(display, line.c_str(), font);
+                drawTextWithFont(display, line.c_str(), cell.x + (cell.w - lineW) / 2, baseline, font,
+                                 selected ? GxEPD_BLACK : GxEPD_WHITE);
+                baseline += titleLineH;
+            }
+        };
+        for (int item = _scrollOffset; item < lastVisibleItem; item++) {
+            const int slot = item - _scrollOffset;
+            const LibraryRect cell = shelf.cell(slot), box = shelf.cover(slot);
+            const int row = slot / Bookcase::COLS;
+            const int plankY = shelf.plankY(row), standY = shelf.standY(row);
+            const bool selected = item == _selectedBookIndex && !BOOK32_HAS_TOUCH;
+            const int index = bookOfItem(item);
+            if (index < 0) continue;
+            const BookEntry& book = _books[index];
+            const bool picture = book.cover && book.cover->valid();
+            // A picture keeps its own shape; books stand on the plank.
+            const int bw = picture ? book.cover->width : box.w, bh = picture ? book.cover->height : box.h;
+            const int bx = cell.x + (cell.w - bw - ShelfArt::bookExtra(shelf.unit)) / 2, by = standY - bh;
+            ShelfArt::drawBookBehind(display, bx, by, bw, bh, shelf.unit);
+            if (picture) {
+                display.fillRect(bx, by, bw, bh, GxEPD_WHITE);
+                book.cover->draw(display, bx, by);
+            } else {
+                drawPlainCover(display, bx, by, bw, bh, book.title);
+            }
+            ShelfArt::drawBookFront(display, bx, by, bw, bh, shelf.unit);
+            drawTitle(cell, plankY, book.title, selected);
+        }
+
+        // === Footer: two lines of help text ===
+        const int footerY = screenH - Bookcase::FOOTER_H;
+        display.drawFastHLine(20, footerY + 4, screenW - 40, GxEPD_BLACK);
+#if BOOK32_HAS_TOUCH
+        if (pageCount > 1) {
+            // Prev and Next buttons (handleTouch: the footer's outer thirds).
+            const int page = _scrollOffset / perPage;
+            const int buttonW = 100, buttonH = 28, buttonY = footerY + 10;
+            auto pageButton = [&](int x, const char* label, bool enabled) {
+                if (!enabled) return;
+                display.drawRoundRect(x, buttonY, buttonW, buttonH, 8, GxEPD_BLACK);
+                display.drawRoundRect(x + 1, buttonY + 1, buttonW - 2, buttonH - 2, 7, GxEPD_BLACK);
+                const int labelW = textWidthForFont(display, label, &FreeSans9pt7b);
+                drawTextWithFont(display, label, x + (buttonW - labelW) / 2, buttonY + 20, &FreeSans9pt7b, GxEPD_BLACK);
+            };
+            pageButton(20, "<  Prev", page > 0);
+            pageButton(screenW - 20 - buttonW, "Next  >", page < pageCount - 1);
+            char pageText[24];
+            snprintf(pageText, sizeof(pageText), "Page %d of %d", page + 1, pageCount);
+            fontMgr.drawTextCentered(display, pageText, buttonY + 20, FONT_SIZE_SMALL, GxEPD_BLACK);
+        }
+#endif
+        {
+            // Two lines of help text at the bottom of the library.
+            const char* hint1 = ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_BUTTON_HINT);
+            const char* hint2 = ReaderLanguage::get(_language, ReaderLanguage::LIBRARY_BUTTON_HINT2);
+            drawTextWithFont(display, hint1, (screenW - textWidthForFont(display, hint1, &FreeSans9pt7b)) / 2,
+                             footerY + 32, &FreeSans9pt7b, GxEPD_BLACK);
+            drawTextWithFont(display, hint2, (screenW - textWidthForFont(display, hint2, &FreeSans9pt7b)) / 2,
+                             footerY + 58, &FreeSans9pt7b, GxEPD_BLACK);
+        }
+
+    } while (display.nextPage());
+}
+
+void AppReader::drawReading() {
+    DisplayMgr& dispMgr = DisplayMgr::getInstance();
+    Book32Display& display = dispMgr.getDisplay();
+    const unsigned long drawStartedAt = millis();
+
+    int flipDirection = 0;
+    // Check if we need a full refresh
+    if (_readingFirstDraw || _pageTurnsSinceRefresh >= _refreshEveryNPages) {
+        Serial.println("AppReader: Full Refresh Cycle");
+        display.setFullWindow();
+        _pageTurnsSinceRefresh = 0;
+        _readingFirstDraw = false;
+    }
+    else { 
+        Serial.printf("AppReader: Partial Refresh (%d/%d)\n", _pageTurnsSinceRefresh + 1, _refreshEveryNPages);
+#if BOOK32_HAS_PAGE_FLIP
+        // Flip: only page turns on a partial refresh. The page is drawn without a
+        // refresh, then the flip shows it.
+        if (_pageTurnStyle == ReaderFontSize::TURN_FLIP && _turnDirection != 0 && PageFlip::begin())
+            flipDirection = _turnDirection;
+#endif
+        if (_turnDirection != 0 && !flipDirection) whitePass(display);
+        display.setPartialWindow(0, 0, display.width(), display.height()); 
+        _pageTurnsSinceRefresh++; 
+    }
+#if BOOK32_HAS_PAGE_FLIP
+    display.holdRefresh(flipDirection != 0);
+#endif
+    
+    // Page numbers: use _globalPageNumber which is tracked at runtime
+    int currentPageNum = _pageHistory.size();  // For render cache key
+    const uint32_t chapterLength = _showReadingPercentage
+                                       ? ReaderPosition::totalVisibleLength(_currentRichContent)
+                                       : 0;
+    
+    _turnDirection = 0;
+
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+        _currentPageRender = _textRenderer->renderRichPageDynamic(display, _currentRichContent,
+                                                                _currentPagePointer.nodeIndex,
+                                                                _currentPagePointer.charOffset,
+                                                                currentPageNum, _globalPageNumber, true);
+        _currentPageRenderValid = true;
+        // The footer is deliberately drawn outside TextRenderer so its
+        // visibility never affects pagination or the page cache.
+        display.setFont(NULL);
+        display.setTextSize(2);
+        display.setTextColor(GxEPD_BLACK);
+
+        const int footerY = display.height() - 24;
+        if (_showChapter) {
+            String chapterTitle = _epubLoader ? _epubLoader->getChapterTitle(_currentChapter) : "";
+            if (chapterTitle.length() == 0)
+                chapterTitle = String(ReaderLanguage::get(_language, ReaderLanguage::CHAPTER_LABEL)) + " " + String(_currentChapter + 1);
+            while (chapterTitle.length() > 0) {
+                int16_t textX, textY;
+                uint16_t textW, textH;
+                display.getTextBounds(chapterTitle, 0, 0, &textX, &textY, &textW, &textH);
+                if (textW <= display.width() * 0.40f) break;
+                chapterTitle.remove(chapterTitle.length() - 1);
+            }
+            display.setCursor(12, footerY);
+            display.print(chapterTitle);
+        }
+        if (_showPageNumber) {
+            char pageText[24];
+            snprintf(pageText, sizeof(pageText), "%s %d",
+                     ReaderLanguage::get(_language, ReaderLanguage::PAGE_LABEL), _globalPageNumber);
+            int16_t textX, textY;
+            uint16_t textW, textH;
+            display.getTextBounds(pageText, 0, 0, &textX, &textY, &textW, &textH);
+            display.setCursor((display.width() - textW) / 2, footerY);
+            display.print(pageText);
+        }
+        if (_showReadingPercentage) {
+            PagePointer pageEnd = {_currentPageRender.nextNodeIndex, _currentPageRender.nextCharOffset};
+            uint32_t chapterRead = _currentPageRender.pageFull
+                                       ? ReaderPosition::toVisibleOffset(_currentRichContent, pageEnd)
+                                       : chapterLength;
+            float chapterFraction = chapterLength > 0
+                                        ? min(1.0f, chapterRead / static_cast<float>(chapterLength))
+                                        : 0.0f;
+            const float bookProgress = _epubLoader
+                                           ? _epubLoader->calculateBookProgress(_currentChapter, chapterFraction)
+                                           : 0.0f;
+            int percentage = constrain(static_cast<int>(bookProgress * 100.0f + 0.5f), 0, 100);
+            char percentageText[8];
+            snprintf(percentageText, sizeof(percentageText), "%d%%", percentage);
+            int16_t textX, textY;
+            uint16_t textW, textH;
+            display.getTextBounds(percentageText, 0, 0, &textX, &textY, &textW, &textH);
+            display.setCursor(display.width() - textW - 12, footerY);
+            display.print(percentageText);
+        }
+        display.setTextSize(1);
+    } while (display.nextPage());
+#if BOOK32_HAS_PAGE_FLIP
+    if (flipDirection) {
+        display.holdRefresh(false);
+        if (!PageFlip::play(flipDirection)) display.refresh(true);
+    }
+#endif
+
+    if (_pageTurnStartedAt) {
+        const unsigned long now = millis();
+        Serial.printf("AppReader: page turn %lums (input to draw %lums, render + panel %lums)\n",
+                      now - _pageTurnStartedAt, drawStartedAt - _pageTurnStartedAt, now - drawStartedAt);
+        _pageTurnStartedAt = 0;
+    }
+}
+
+void AppReader::update() {
+    if (_state == VIEW_LIBRARY && millis() - _lastBatteryPoll >= 30000) {
+        _lastBatteryPoll = millis();
+        const int battery = BatteryMgr::getInstance().refreshNow().percentage;
+        if (_shownBattery >= 0 && abs(battery - _shownBattery) >= 5) {
+            _libraryHeaderOnly = true;
+            _needsRedraw = true;
+        }
+    }
+#if BOOK32_HAS_PAGE_BOOKS
+    if (_state == VIEW_READING && _pageBook) {
+#if BOOK32_HAS_MULTITOUCH
+        pollPageGestures();
+#endif
+        if (!_needsRedraw && !_gestureActive && millis() - _pageDrawnAt > 150) {
+            prefetchNextPage();
+            ensureFullPage();
+#if BOOK32_HAS_LIVE_VIEW
+            prepareLiveSources();
+#endif
+        }
+    }
+#endif
+    if (_progressSavePending && millis() - _lastPageTurnAt >= PROGRESS_SAVE_DELAY_MS) {
+        const unsigned long startedAt = millis();
+        saveReadingProgress(true);
+        Serial.printf("AppReader: progress saved in %lums\n", millis() - startedAt);
+    }
+}
+
+void AppReader::drawSettings() {
+    Book32Display& display = DisplayMgr::getInstance().getDisplay();
+    const int w = display.width();
+    const int h = display.height();
+    const int rowY = 104;
+    const int rowHeight = 54;
+    const bool dutch = _language == ReaderLanguage::DUTCH;
+
+    const char* labels[6] = {
+        ReaderLanguage::get(_language, ReaderLanguage::LANGUAGE_LABEL),
+        ReaderLanguage::get(_language, ReaderLanguage::ORIENTATION_LABEL),
+        ReaderLanguage::get(_language, ReaderLanguage::FONT_FAMILY_LABEL),
+        ReaderLanguage::get(_language, ReaderLanguage::FONT_SIZE_LABEL),
+        ReaderLanguage::get(_language, ReaderLanguage::SLEEP_TIMEOUT_LABEL),
+        ReaderLanguage::get(_language, ReaderLanguage::BACK_TO_LIBRARY)
+    };
+
+    const char* languageValue = ReaderLanguage::get(_language,
+        dutch ? ReaderLanguage::DUTCH_LABEL : ReaderLanguage::ENGLISH_LABEL);
+    const int rotation = DisplayMgr::getInstance().getRotation();
+    const char* orientationValue = ReaderLanguage::get(_language,
+        rotation == 1 ? ReaderLanguage::LANDSCAPE_180_LABEL : ReaderLanguage::LANDSCAPE_LABEL);
+    const char* fontValue = ReaderLanguage::get(_language,
+        _useOpenSans ? ReaderLanguage::OPEN_SANS_LABEL : ReaderLanguage::FREESANS_LABEL);
+    char fontSizeValue[20];
+    snprintf(fontSizeValue, sizeof(fontSizeValue), "%d px", _fontPx);
+
+    const int timeout = BatteryMgr::getInstance().sleepTimeoutMinutes();
+    ReaderLanguage::Text sleepKey = ReaderLanguage::SLEEP_10_MINUTES;
+    switch (timeout) {
+        case 0: sleepKey = ReaderLanguage::SLEEP_OFF_LABEL; break;
+        case 1: sleepKey = ReaderLanguage::SLEEP_1_MINUTE; break;
+        case 5: sleepKey = ReaderLanguage::SLEEP_5_MINUTES; break;
+        case 10: sleepKey = ReaderLanguage::SLEEP_10_MINUTES; break;
+        case 15: sleepKey = ReaderLanguage::SLEEP_15_MINUTES; break;
+        case 30: sleepKey = ReaderLanguage::SLEEP_30_MINUTES; break;
+        case 60: sleepKey = ReaderLanguage::SLEEP_60_MINUTES; break;
+        default: break;
+    }
+    const char* timeoutValue = ReaderLanguage::get(_language, sleepKey);
+    const char* values[6] = {languageValue, orientationValue, fontValue, fontSizeValue, timeoutValue, ""};
+
+    display.setFullWindow();
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+        // Header: this top-left outline is the Back affordance; KEY2 also backs out.
+        display.drawRoundRect(10, 10, 48, 48, 8, GxEPD_BLACK);
+        display.drawLine(41, 22, 27, 34, GxEPD_BLACK);
+        display.drawLine(27, 34, 41, 46, GxEPD_BLACK);
+        display.drawLine(28, 34, 47, 34, GxEPD_BLACK);
+        display.setFont(&FreeSansBold18pt7b);
+        display.setTextColor(GxEPD_BLACK);
+        display.setCursor(78, 42);
+        display.print(ReaderLanguage::get(_language, ReaderLanguage::SETTINGS_TITLE));
+        display.drawFastHLine(10, 70, w - 20, GxEPD_BLACK);
+
+        for (int i = 0; i < 6; ++i) {
+            const int y = rowY + i * rowHeight;
+            if (i == _settingsSelection) {
+                display.fillRoundRect(18, y - 32, w - 36, 46, 8, GxEPD_BLACK);
+                display.setTextColor(GxEPD_WHITE);
+            } else {
+                display.drawRoundRect(18, y - 32, w - 36, 46, 8, GxEPD_BLACK);
+                display.setTextColor(GxEPD_BLACK);
+            }
+            display.setFont(&FreeSans12pt7b);
+            display.setCursor(38, y - 3);
+            display.print(labels[i]);
+            if (values[i][0]) {
+                int16_t bx, by;
+                uint16_t bw, bh;
+                display.getTextBounds(values[i], 0, 0, &bx, &by, &bw, &bh);
+                display.setCursor(w - 40 - static_cast<int>(bw), y - 3);
+                display.print(values[i]);
+            }
+        }
+        display.setTextColor(GxEPD_BLACK);
+        display.setFont(&FreeSans9pt7b);
+        display.setCursor(20, h - 40);
+        display.print(ReaderLanguage::get(_language, ReaderLanguage::PREVIOUS_NEXT_HINT));
+        display.setCursor(20, h - 14);
+        display.print(ReaderLanguage::get(_language, ReaderLanguage::SETTINGS_HINT2));
+    } while (display.nextPage());
+    _settingsFirstDraw = false;
+}
+
+void AppReader::applyFontSize(int px) {
+    _fontPx = ReaderFontSize::clampPx(px);
+    if (_textRenderer) _textRenderer->setFontSize(_fontPx);
+    if (_epubLoader) resetPageCacheForLayout();
+
+    // Re-render the current page from its saved start pointer at the new size.
+    // The pointer is a content position (node + char offset), so it's font-size
+    // independent; the renderer recomputes where this page ends and the next
+    // begins, keeping word-wrap and page breaks consistent.
+    _currentPageRenderValid = false;
+    _readingFirstDraw = true;     // Full refresh to clear the old layout cleanly
+    _pageTurnsSinceRefresh = 0;
+    _needsRedraw = true;
+}
+
+void AppReader::applyFontFamily(bool useOpenSans) {
+    _useOpenSans = useOpenSans;
+    if (_textRenderer) _textRenderer->setFontFamily(useOpenSans);
+    if (_epubLoader) resetPageCacheForLayout();
+    _currentPageRenderValid = false;
+    _readingFirstDraw = true;
+    _pageTurnsSinceRefresh = 0;
+    _needsRedraw = true;
+}
+
+void AppReader::applyPageTurn(uint8_t style) {
+    // Preserve the selected page-turn style for the next turn.
+    _pageTurnStyle = style < ReaderFontSize::TURN_COUNT ? style : ReaderFontSize::TURN_STANDARD;
+    if (_menuOpen) _needsRedraw = true;
+}
+
+void AppReader::forceRedraw() {
+    _libraryFirstDraw = true;
+    _librarySelectionOnlyRedraw = false;  // Repaint the whole library view
+    _currentPageRenderValid = false;
+    _readingFirstDraw = true;             // Repaint the whole reading view
+    _needsRedraw = true;
+}
+
+uint32_t AppReader::currentVisibleOffset() const {
+    return ReaderPosition::toVisibleOffset(_currentRichContent, _currentPagePointer);
+}
+
+uint32_t AppReader::readerLayoutKey() const {
+    const Book32Display& display = DisplayMgr::getInstance().getDisplay();
+    uint32_t hash = 2166136261u;
+    const uint32_t values[] = {
+        READER_LAYOUT_VERSION,
+        static_cast<uint32_t>(_fontPx),
+        static_cast<uint32_t>(_useOpenSans ? 1 : 0),
+        static_cast<uint32_t>(display.width()),
+        static_cast<uint32_t>(display.height())
+    };
+    for (uint32_t value : values) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            hash ^= static_cast<uint8_t>((value >> shift) & 0xFF);
+            hash *= 16777619u;
+        }
+    }
+    return hash;
+}
+
+void AppReader::resetPageCacheForLayout() {
+    if (_currentBookPath.length() == 0) return;
+    _pageCache.begin(_currentBookPath, _currentBookSize, _currentBookFingerprint, readerLayoutKey());
+    _pageHistory.clear();
+    if (!_currentRichContent.empty()) rememberCurrentPage();
+}
+
+void AppReader::rememberCurrentPage() {
+    if (_currentRichContent.empty() || _currentChapter < 0) return;
+    _pageCache.rememberPage(static_cast<uint16_t>(_currentChapter), currentVisibleOffset());
+}
+
+void AppReader::rebuildPageHistory() {
+    _pageHistory.clear();
+    if (_currentRichContent.empty() || _currentChapter < 0) return;
+
+    uint32_t currentOffset = currentVisibleOffset();
+    std::vector<uint32_t> pages = _pageCache.pagesForChapter(static_cast<uint16_t>(_currentChapter));
+    for (uint32_t offset : pages) {
+        if (offset >= currentOffset) break;
+        _pageHistory.push_back(ReaderPosition::fromVisibleOffset(_currentRichContent, offset));
+    }
+}
+
+// --- Page-turn styles ----------------------------------------------------------
+
+// Wipe sweeps white across the page in the direction of the turn; clear whites
+// the whole page in one pass. Either way the new page is then drawn on white,
+// which leaves less of the old page behind than drawing straight over it.
+void AppReader::whitePass(Book32Display& display) {
+#if BOOK32_HAS_TOUCH
+    if (_pageTurnStyle != ReaderFontSize::TURN_WIPE && _pageTurnStyle != ReaderFontSize::TURN_CLEAR) return;
+#if BOOK32_PARALLEL_EPD
+    const int wipeSteps = 4;
+#else
+    const int wipeSteps = 3;  // each pass costs more on the SPI panel
+#endif
+    const int steps = _pageTurnStyle == ReaderFontSize::TURN_WIPE ? wipeSteps : 1;
+    const int w = display.width(), h = display.height();
+    for (int step = 1; step <= steps; step++) {
+        const int cover = (w * step) / steps;
+        // The next page comes in from the right, the previous from the left.
+        const int x = _turnDirection > 0 ? w - cover : 0;
+        display.setPartialWindow(0, 0, w, h);
+        display.firstPage();
+        do {
+            display.fillRect(x, 0, cover, h, GxEPD_WHITE);
+        } while (display.nextPage());
+    }
+#else
+    (void)display;
+#endif
+}
+
+// --- In-book menu --------------------------------------------------------------
+
+#if BOOK32_HAS_TOUCH
+
+namespace {
+
+struct MenuRect {
+    int x = 0, y = 0, w = 0, h = 0;
+    MenuRect() = default;
+    MenuRect(int left, int top, int width, int height) : x(left), y(top), w(width), h(height) {}
+    bool contains(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+};
+
+// One layout for drawing and for touches. Everything scales with the width
+// from the Sticky's 480 pixels.
+struct MenuLayout {
+    int margin, titleBaseline;
+    int sizeLabelY, familyLabelY, turnLabelY, refreshLabelY;
+    MenuRect sizeStep[4];   // -5, -1, +1, +5
+    MenuRect sizeValue;
+    MenuRect preview;
+    MenuRect family[2];     // Open Sans, FreeSans
+    MenuRect turn[ReaderFontSize::TURN_COUNT];
+    MenuRect refreshDown, refreshValue, refreshUp;
+    MenuRect library, resume;
+
+    MenuLayout(int w, int h) {
+        auto u = [w](int value) { return (value * w) / 480; };
+        margin = u(24);
+        const int gap = u(12);
+        const int rowH = u(62);
+        const int labelH = u(30);
+        const int sectionGap = u(16);
+        const int inner = w - margin * 2;
+        int y = u(18);
+        titleBaseline = y + u(34);
+        y += u(64);
+
+        // Text size
+        sizeLabelY = y + labelH - u(8);
+        y += labelH;
+        const int stepW = (inner - u(130) - gap * 4) / 4;
+        int x = margin;
+        for (int i = 0; i < 4; i++) {
+            if (i == 2) {
+                sizeValue = {x, y, u(130), rowH};
+                x += u(130) + gap;
+            }
+            sizeStep[i] = {x, y, stepW, rowH};
+            x += stepW + gap;
+        }
+        y += rowH + gap;
+        preview = {margin, y, inner, u(112)};
+        y += preview.h + sectionGap;
+
+        // Font
+        familyLabelY = y + labelH - u(8);
+        y += labelH;
+        const int halfW = (inner - gap) / 2;
+        family[0] = {margin, y, halfW, rowH};
+        family[1] = {margin + halfW + gap, y, inner - halfW - gap, rowH};
+        y += rowH + sectionGap;
+
+        // Page turn
+        turnLabelY = y + labelH - u(8);
+        y += labelH;
+        const int n = ReaderFontSize::TURN_COUNT;
+        const int turnW = (inner - gap * (n - 1)) / n;
+        for (int i = 0; i < n; i++) {
+            turn[i] = {margin + (turnW + gap) * i, y, turnW, rowH};
+        }
+        y += rowH + sectionGap;
+
+        // Full refresh
+        refreshLabelY = y + labelH - u(8);
+        y += labelH;
+        const int smallW = u(96);
+        refreshDown = {margin, y, smallW, rowH};
+        refreshUp = {w - margin - smallW, y, smallW, rowH};
+        refreshValue = {margin + smallW + gap, y, inner - (smallW + gap) * 2, rowH};
+
+        const int bottomY = h - margin - rowH;
+        library = {margin, bottomY, halfW, rowH};
+        resume = {margin + halfW + gap, bottomY, inner - halfW - gap, rowH};
+    }
+};
+
+void drawMenuButton(Book32Display& display, const MenuRect& r, const char* label, bool selected,
+                    int fontSize = FONT_SIZE_BODY) {
+    FontMgr& fonts = FontMgr::getInstance();
+    if (selected) display.fillRect(r.x, r.y, r.w, r.h, GxEPD_BLACK);
+    else {
+        display.drawRect(r.x, r.y, r.w, r.h, GxEPD_BLACK);
+        display.drawRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, GxEPD_BLACK);
+    }
+    const int textW = fonts.getTextWidth(label, fontSize);
+    const int baseline = r.y + r.h / 2 + fonts.getTextHeight(fontSize) / 3;
+    fonts.drawText(display, label, r.x + (r.w - textW) / 2, baseline, fontSize,
+                   selected ? GxEPD_WHITE : GxEPD_BLACK);
+}
+
+void drawMenuValue(Book32Display& display, const MenuRect& r, const char* text) {
+    FontMgr& fonts = FontMgr::getInstance();
+    const int textW = fonts.getTextWidth(text, FONT_SIZE_SUBTITLE);
+    const int baseline = r.y + r.h / 2 + fonts.getTextHeight(FONT_SIZE_SUBTITLE) / 3;
+    fonts.drawText(display, text, r.x + (r.w - textW) / 2, baseline, FONT_SIZE_SUBTITLE, GxEPD_BLACK);
+}
+
+const char* const TURN_LABELS[4] = {"Standard", "Wipe", "Clear", "Flip"};
+const int SIZE_STEPS[4] = {-5, -1, 1, 5};
+const char* const SIZE_STEP_LABELS[4] = {"-5", "-1", "+1", "+5"};
+
+}  // namespace
+
+void AppReader::openMenu() {
+    if (!_textRenderer || !_epubLoader) return;
+    _menuOpen = true;
+    _menuLayoutChanged = false;
+    _menuSettingsChanged = false;
+    _needsRedraw = true;
+}
+
+void AppReader::closeMenu() {
+    if (!_menuOpen) return;
+    _menuOpen = false;
+    if (_menuLayoutChanged || _menuSettingsChanged) saveSettings();
+    // The page keeps its starting position; a new size or font only moves
+    // where it ends, so the saved page starts for the old layout go.
+    if (_menuLayoutChanged && _epubLoader) resetPageCacheForLayout();
+    _currentPageRenderValid = false;
+    _turnDirection = 0;
+    _readingFirstDraw = true;   // Full refresh: the menu leaves nothing behind
+    _pageTurnsSinceRefresh = 0;
+    _needsRedraw = true;
+}
+
+void AppReader::menuFontSize(int px) {
+    px = ReaderFontSize::clampPx(px);
+    if (px == _fontPx) return;
+    _fontPx = px;
+    if (_textRenderer) _textRenderer->setFontSize(px);
+    _menuLayoutChanged = true;
+    _needsRedraw = true;
+}
+
+void AppReader::menuTouch(uint16_t x, uint16_t y) {
+    const MenuLayout layout(SCREEN_WIDTH, SCREEN_HEIGHT);
+    if (AppHeader::hit(x, y)) {
+        SoundMgr::getInstance().beep();
+        closeMenu();
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (layout.sizeStep[i].contains(x, y)) {
+            menuFontSize(_fontPx + SIZE_STEPS[i]);
+            return;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!layout.family[i].contains(x, y)) continue;
+        const bool openSans = i == 0;
+        if (openSans == _useOpenSans) return;
+        _useOpenSans = openSans;
+        if (_textRenderer) _textRenderer->setFontFamily(openSans);
+        _menuLayoutChanged = true;
+        _needsRedraw = true;
+        return;
+    }
+    for (int i = 0; i < ReaderFontSize::TURN_COUNT; i++) {
+        if (!layout.turn[i].contains(x, y)) continue;
+        if (_pageTurnStyle == i) return;
+        _pageTurnStyle = static_cast<uint8_t>(i);
+        _menuSettingsChanged = true;
+        _needsRedraw = true;
+        return;
+    }
+    if (layout.refreshDown.contains(x, y) || layout.refreshUp.contains(x, y)) {
+        const int step = layout.refreshUp.contains(x, y) ? 1 : -1;
+        const int value = constrain(_refreshEveryNPages + step, 1, 100);
+        if (value == _refreshEveryNPages) return;
+        _refreshEveryNPages = value;
+        _menuSettingsChanged = true;
+        _needsRedraw = true;
+        return;
+    }
+    if (layout.library.contains(x, y)) {
+        SoundMgr::getInstance().beep();
+        closeMenu();
+        backToLibrary();
+        return;
+    }
+    if (layout.resume.contains(x, y)) closeMenu();
+}
+
+void AppReader::drawMenu() {
+    Book32Display& display = DisplayMgr::getInstance().getDisplay();
+    FontMgr& fonts = FontMgr::getInstance();
+    const int w = display.width(), h = display.height();
+    const MenuLayout layout(w, h);
+
+    // The size the page will really use: FreeSans only has three.
+    const bool exact = ReaderFonts::exactSize(_useOpenSans, _fontPx);
+    char sizeText[16];
+    snprintf(sizeText, sizeof(sizeText), "%d px", _fontPx);
+    char refreshText[24];
+    snprintf(refreshText, sizeof(refreshText), _refreshEveryNPages == 1 ? "every page" : "every %d pages",
+             _refreshEveryNPages);
+
+    display.setPartialWindow(0, 0, w, h);
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+        display.setTextColor(GxEPD_BLACK);
+        // The shared header: Back returns to the page.
+        AppHeader::draw(display, "Reading settings", AppHeader::BACK);
+
+        fonts.drawText(display, "Text size", layout.margin, layout.sizeLabelY, FONT_SIZE_BODY);
+        for (int i = 0; i < 4; i++) {
+            drawMenuButton(display, layout.sizeStep[i], SIZE_STEP_LABELS[i], false, FONT_SIZE_SUBTITLE);
+        }
+        drawMenuValue(display, layout.sizeValue, sizeText);
+
+        // A line of the book's own text font at the chosen size.
+        const MenuRect& box = layout.preview;
+        display.drawRect(box.x, box.y, box.w, box.h, GxEPD_BLACK);
+        if (_textRenderer) {
+            const GFXfont* font = _textRenderer->bodyFont();
+            display.setFont(font);
+            display.setTextSize(1);
+            display.setTextColor(GxEPD_BLACK);
+            String sample = "The quick brown fox jumps over";
+            int16_t textX = 0, textY = 0;
+            uint16_t textW = 0, textH = 0;
+            while (sample.length() > 1) {
+                display.getTextBounds(sample, 0, 0, &textX, &textY, &textW, &textH);
+                if (static_cast<int>(textW) <= box.w - 24) break;
+                sample.remove(sample.length() - 1);
+            }
+            sample.trim();
+            display.getTextBounds(sample, 0, 0, &textX, &textY, &textW, &textH);
+            // Centre the inked box (textY is its top, relative to the baseline).
+            const int baseline = box.y + (box.h - static_cast<int>(textH)) / 2 - textY;
+            display.setCursor(box.x + (box.w - static_cast<int>(textW)) / 2 - textX, baseline);
+            display.print(sample);
+            display.setFont(NULL);
+        }
+
+        fonts.drawText(display, exact ? "Font" : "Font (FreeSans: 18, 24 or 35 px)", layout.margin,
+                       layout.familyLabelY, FONT_SIZE_BODY);
+        drawMenuButton(display, layout.family[0], "Open Sans", _useOpenSans);
+        drawMenuButton(display, layout.family[1], "FreeSans", !_useOpenSans);
+
+        fonts.drawText(display, "Page turn", layout.margin, layout.turnLabelY, FONT_SIZE_BODY);
+        for (int i = 0; i < ReaderFontSize::TURN_COUNT; i++) {
+            // Four buttons are narrower: a label that won't fit takes the smaller size.
+            const bool fits = FontMgr::getInstance().getTextWidth(TURN_LABELS[i], FONT_SIZE_BODY) <=
+                              layout.turn[i].w - 12;
+            drawMenuButton(display, layout.turn[i], TURN_LABELS[i], _pageTurnStyle == i,
+                           fits ? FONT_SIZE_BODY : FONT_SIZE_SMALL);
+        }
+
+        fonts.drawText(display, "Full refresh", layout.margin, layout.refreshLabelY, FONT_SIZE_BODY);
+        drawMenuButton(display, layout.refreshDown, "-", false, FONT_SIZE_SUBTITLE);
+        drawMenuButton(display, layout.refreshUp, "+", false, FONT_SIZE_SUBTITLE);
+        drawMenuValue(display, layout.refreshValue, refreshText);
+
+        drawMenuButton(display, layout.library, "Library", false);
+        drawMenuButton(display, layout.resume, "Back to book", true);
+    } while (display.nextPage());
+}
+
+#endif  // BOOK32_HAS_TOUCH

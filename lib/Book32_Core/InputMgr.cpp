@@ -1,0 +1,755 @@
+#include "InputMgr.h"
+#include "BatteryMgr.h"
+#include "DisplayMgr.h"
+#include <cstdlib>
+#include <esp_heap_caps.h>
+#if defined(BOARD_METALIO_EINK4_PLUS)
+extern "C" void metalio_expander_lock(void);
+extern "C" void metalio_expander_unlock(void);
+#endif
+#if BOOK32_PARALLEL_EPD
+#include <Wire.h>
+#include "LilygoControls.h"
+#include "StickyGrayImage.h"
+#if defined(BOARD_METALIO_EINK4_PLUS)
+#include "MetalioBoard.h"
+#include "MetalioControls.h"
+#endif
+#endif
+
+#if defined(BOARD_SEEED_STICKY)
+InputMgr::InputMgr() : btn(PIN_BUTTON, true, true),
+                       btnUp(PIN_BUTTON_UP, true, true),
+                       btnDown(PIN_BUTTON_DOWN, true, true) {
+#elif defined(PIN_BUTTON_PREV)
+InputMgr::InputMgr() : btn(PIN_BUTTON, true, true),
+                       btnPrev(PIN_BUTTON_PREV, true, true),
+                       btnHome(PIN_BUTTON_HOME, true, true) {
+#else
+InputMgr::InputMgr() : btn(PIN_BUTTON, true, true) {
+#endif
+    callback = nullptr;
+    touchCallback = nullptr;
+}
+
+InputMgr& InputMgr::getInstance() {
+    static InputMgr instance;
+    return instance;
+}
+
+void InputMgr::init() {
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    MetalioControls::instance().init();
+#elif BOOK32_PARALLEL_EPD
+    LilygoControls::instance().init();
+#endif
+    btn.setDebounceMs(30);
+    btn.setClickMs(100);
+#if BOOK32_HAS_TOUCH
+    // The Sticky shares confirm and power on GPIO4. A short release remains
+    // Select/Back; holding for two seconds requests deep sleep.
+    btn.setPressMs(2000);
+#else
+    // KEY3 hold is the select action; 250 ms is the requested threshold.
+    btn.setPressMs(250);
+#endif
+    btn.attachClick(staticClick, this);
+    btn.attachLongPressStart(staticLongPress, this);
+
+#if defined(BOARD_SEEED_STICKY)
+    btnUp.setDebounceMs(30);
+    btnDown.setDebounceMs(30);
+    btnUp.setClickMs(100);
+    btnDown.setClickMs(100);
+    btnUp.attachClick(staticUp, this);
+    btnDown.attachClick(staticDown, this);
+#endif
+#if defined(PIN_BUTTON_PREV)
+    // TRMNL kit: KEY1 turns back a page, KEY2 returns to the main menu.
+    btnPrev.setDebounceMs(30);
+    btnHome.setDebounceMs(30);
+    btnPrev.setClickMs(100);
+    btnHome.setClickMs(100);
+    btnPrev.attachClick(staticUp, this);
+    btnHome.setPressMs(250);  // KEY2 held 250 ms or more opens Settings
+    btnHome.attachClick(staticHome, this);
+    btnHome.attachLongPressStart(staticHomeLong, this);
+#endif
+#if BOOK32_HAS_TOUCH
+    touch.begin();
+#endif
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    // The main loop stops for every screen refresh (0.4 to 1.6 s here), so a
+    // quick tap made meanwhile was never seen. A task samples the touch
+    // controller and the expander's keys every 10 ms instead (Wire locks each
+    // transaction), and the loop works through what it recorded.
+    if (!_touchTask && touch.available()) {
+        _touchFrames = xQueueCreate(TOUCH_QUEUE_LENGTH, sizeof(TouchFrame));
+        _touchTaskRun = true;
+        if (!_touchFrames || xTaskCreate(touchTaskMain, "TouchPoll", 4096, this, 5, &_touchTask) != pdPASS) {
+            Serial.println("Touch task failed to start; touch is read by the loop");
+            _touchTask = nullptr;
+            _touchTaskRun = false;
+        }
+    }
+#endif
+
+#if !BOOK32_PARALLEL_EPD
+    if (!_taskHandle) {
+        BaseType_t result = xTaskCreatePinnedToCore(
+            inputTask, "InputPoll", 4096, this, 2, &_taskHandle, 1);
+        _taskRunning = (result == pdPASS);
+        if (!_taskRunning) {
+            Serial.println("Input task failed to start; falling back to loop polling");
+            _taskHandle = nullptr;
+        }
+    }
+#endif
+}
+
+void InputMgr::pollSerialCommands() {
+    while (Serial.available()) {
+        const char ch = Serial.read();
+        if (ch != '\n' && ch != '\r') {
+            if (_serialLine.length() < 128) _serialLine += ch;
+            continue;
+        }
+        if (_serialLine.isEmpty()) continue;
+        int x = 0, y = 0, ms = 0;
+        (void)x; (void)y; (void)ms;
+        const char* line = _serialLine.c_str();
+        if (false) {
+        }
+        else if (!strncmp(line, "key ", 4)) {
+            // Board-button actions, for testing without touching the device.
+            const char* k = line + 4;
+            const InputAction a = !strcmp(k, "next") ? INPUT_NEXT : !strcmp(k, "prev") ? INPUT_PREV
+                                : !strcmp(k, "select") ? INPUT_SELECT : !strcmp(k, "back") ? INPUT_BACK
+                                : !strcmp(k, "home") ? INPUT_HOME
+                                : !strcmp(k, "settings") ? INPUT_SETTINGS : INPUT_NONE;
+            if (a != INPUT_NONE) enqueueAction(a);
+            // Counts as activity, as a real press does (keeps long tests awake;
+            // "key none" does only that).
+            BatteryMgr::getInstance().resetIdleTimer();
+            Serial.printf("Serial: key %s\n", k);
+        }
+        else if (!strcmp(line, "sleep off") || !strcmp(line, "sleep on")) {
+            // Idle sleep off for long tests (until restart).
+            const bool off = line[7] == 'f';
+            BatteryMgr::getInstance().setIdleSleepSuspended(off);
+            BatteryMgr::getInstance().resetIdleTimer();
+            Serial.printf("Serial: idle sleep %s\n", off ? "off until restart" : "on");
+        }
+        else if (!strcmp(line, "cover")) {
+            _serialLine = "";
+            Serial.printf("Serial: cover %s\n", BatteryMgr::getInstance().previewSleepCover() ? "drawn" : "unavailable");
+            return;
+        }
+#if BOOK32_PARALLEL_EPD
+        else if (!strncmp(line, "gray pulses", 11)) {
+            // Test hook: "gray pulses B0..B15 W0..W15", the black and white
+            // pass counts per native level, until restart (for "gray levels").
+            static uint8_t blacks[16], whites[16];
+            const char* p = line + 11;
+            char* end;
+            int n = 0;
+            for (; n < 32; ++n) {
+                const long v = strtol(p, &end, 10);
+                if (end == p) break;
+                (n < 16 ? blacks[n] : whites[n - 16]) = uint8_t(v);
+                p = end;
+            }
+            if (n == 32) DisplayMgr::getInstance().getDisplay().setGrayPulses(blacks, whites);
+            Serial.printf("Serial: gray pulses %s\n", n == 32 ? "set" : "need 32 numbers");
+        }
+        else if (!strcmp(line, "gray ramp") || !strcmp(line, "gray levels")) {
+            // The 16 native gray levels as labelled bands, 0 (top) to 15,
+            // for measuring the panel's tone response. Each band's ends stay
+            // white, a local reference that cancels uneven lighting.
+            _serialLine = "";
+            const bool raw = line[5] == 'l';  // "gray levels": native levels, no tone table
+            Book32Display& display = DisplayMgr::getInstance().getDisplay();
+            constexpr int LABEL_W = 48, LEVELS = StickyGrayImage::PANEL_TONE_COUNT;
+            const int bandH = display.height() / LEVELS, w = display.width() - LABEL_W;
+            uint8_t* gray = static_cast<uint8_t*>(ps_malloc(w * bandH * LEVELS));
+            if (!gray) return;
+            display.setFullWindow();
+            display.fillScreen(GxEPD_WHITE);
+            display.setTextColor(GxEPD_BLACK);
+            display.setTextSize(2);
+            for (int i = 0; i < LEVELS; ++i) {
+                for (int row = 0; row < bandH; ++row) {
+                    uint8_t* line = gray + (i * bandH + row) * w;
+                    memset(line, 255, w);
+                    memset(line + w / 5, raw ? i : StickyGrayImage::PANEL_TONES[i].lightness, w * 3 / 5);
+                }
+                display.setCursor(8, i * bandH + bandH / 2 - 7);
+                display.print(i);
+            }
+            display.setTextSize(1);
+            if (raw) {
+                // White margins are level 15 in raw mode.
+                for (int k = 0; k < w * bandH * LEVELS; ++k) if (gray[k] == 255) gray[k] = 15;
+                display.setGrayRawOnce();
+            }
+            const bool drawn = display.drawGrayCover(gray, LABEL_W, 0, w, bandH * LEVELS);
+            free(gray);
+            Serial.printf("Serial: gray ramp %s\n", drawn ? "drawn" : "unavailable");
+            return;
+        }
+#endif
+        else if (sscanf(line, "cpu %d", &x) == 1) {
+            // Test hook: the CPU clock (80, 160 or 240 MHz) until something changes it.
+            setCpuFrequencyMhz(x);
+            Serial.printf("Serial: cpu %u MHz\n", unsigned(getCpuFrequencyMhz()));
+        }
+#if defined(BOARD_METALIO_EINK4_PLUS)
+        else if (sscanf(line, "volume %d", &x) == 1) {
+            // Test hook: the overall volume (as the volume keys set it).
+            auto& controls = MetalioControls::instance();
+            MetalioControls::Settings s = controls.settings();
+            s.volume = constrain(x, 0, 100);
+            controls.save(s);
+            Serial.printf("Serial: volume %u%%\n", unsigned(s.volume));
+        }
+        else if (!strcmp(line, "pmic")) {
+            // Test hook: is the panel's power supply really off? Expander
+            // port 0: P0.0 VCOM_CTRL, P0.1 PWRUP, P0.2 WAKEUP out; P0.7 PWR_GOOD in.
+            auto read = [](uint8_t address, uint8_t reg) -> int {
+                Wire.beginTransmission(address);
+                Wire.write(reg);
+                if (Wire.endTransmission(false) != 0) return -1;
+                return Wire.requestFrom(address, uint8_t(1)) == 1 ? Wire.read() : -1;
+            };
+            metalio_expander_lock();
+            const int in0 = read(0x20, 0x00), out0 = read(0x20, 0x02);
+            const int pg = read(0x68, 0x0F), enable = read(0x68, 0x01);
+            metalio_expander_unlock();
+            Serial.printf("Serial: pmic lines out 0x%02X (VCOM %d PWRUP %d WAKEUP %d), in 0x%02X (PWR_GOOD %d), "
+                          "TPS pg 0x%02X enable 0x%02X (-1 = asleep)\n",
+                          out0 & 0xff, out0 >= 0 && (out0 & 1), out0 >= 0 && (out0 & 2) != 0, out0 >= 0 && (out0 & 4) != 0,
+                          in0 & 0xff, in0 >= 0 && (in0 & 0x80) != 0, pg, enable);
+        }
+#endif
+        else if (!strcmp(line, "heap")) {
+            // Test hook: internal RAM (Wi-Fi and Bluetooth need it) and PSRAM.
+            // (No largest-block query on the 16 MB PSRAM: that walk holds the
+            // heap lock long enough to trip the interrupt watchdog.)
+            Serial.printf("Serial: internal free %u, largest %u, min %u | dma free %u, largest %u | psram free %u\n",
+                          unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                          unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                          unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                          unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+                          unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+                          unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        }
+#if defined(BOARD_SEEED_STICKY) || defined(BOARD_LILYGO_T5S3_PRO) || defined(BOARD_METALIO_EINK4_PLUS)
+        else if (!strcmp(line, "screen")) {
+            // Test hook: the drawing canvas as hex rows, for a picture of the
+            // screen without a camera: "row:hex" lines of the raw canvas, 1 = white.
+            _serialLine = "";
+            Book32Display& display = DisplayMgr::getInstance().getDisplay();
+            const uint8_t* buffer = display.getBuffer();
+            const int rotation = display.getRotation();
+            const int rawW = rotation & 1 ? display.height() : display.width();
+            const int rawH = rotation & 1 ? display.width() : display.height();
+            const int stride = (rawW + 7) / 8;
+#if defined(BOARD_METALIO_EINK4_PLUS)
+            Serial.setTxTimeoutMs(100);  // a reader is there: wait, don't drop rows
+#endif
+            Serial.printf("SCREEN %d %d %d\n", rawW, rawH, rotation);
+            static const char HEX_DIGITS[] = "0123456789abcdef";
+            char row[2 * 160 + 1];
+            for (int y = 0; buffer && y < rawH; ++y) {
+                for (int x = 0; x < stride && x < 160; ++x) {
+                    row[2 * x] = HEX_DIGITS[buffer[y * stride + x] >> 4];
+                    row[2 * x + 1] = HEX_DIGITS[buffer[y * stride + x] & 15];
+                }
+                row[2 * min(stride, 160)] = 0;
+                // Numbered, so a reader can tell which rows a busy USB link
+                // dropped and ask again; the pause lets native USB drain.
+                Serial.printf("%d:%s\n", y, row);
+                Serial.flush();
+                delay(2);
+            }
+            Serial.println("END SCREEN");
+#if defined(BOARD_METALIO_EINK4_PLUS)
+            Serial.flush();
+            Serial.setTxTimeoutMs(0);  // never block when nobody reads
+#endif
+            return;
+        }
+#endif
+        else if (!strcmp(line, "sleep")) {
+            _serialLine = "";
+            Serial.println("Serial: sleep");
+            BatteryMgr::getInstance().enterIdleSleep();
+            return;
+        }
+        else if (serialHandler) serialHandler(line);
+        _serialLine = "";
+    }
+}
+
+void InputMgr::update() {
+    pollSerialCommands();
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    MetalioControls::instance().apply();
+    pollFrontlightButton();
+#elif BOOK32_PARALLEL_EPD
+    LilygoControls::instance().apply();
+    pollFrontlightButton();
+#endif
+    if (!_taskRunning) {
+        btn.tick();
+#if defined(BOARD_SEEED_STICKY)
+        btnUp.tick();
+        btnDown.tick();
+#endif
+#if defined(PIN_BUTTON_PREV)
+        btnPrev.tick();
+        btnHome.tick();
+#endif
+#if BOOK32_HAS_TOUCH
+        pollTouch();
+#endif
+    }
+
+    InputEvent event;
+    while (dequeueEvent(event)) {
+        if (!event.touch && event.action == INPUT_POWER_SLEEP) {
+            BatteryMgr::getInstance().enterIdleSleep();
+            return;
+        }
+        if (event.touch) {
+            if (touchCallback) touchCallback(event.x, event.y);
+        } else if (callback) {
+            callback(event.action);
+        }
+    }
+}
+
+void InputMgr::prepareForSleep() {
+    if (_taskHandle) {
+        vTaskDelete(_taskHandle);
+        _taskHandle = nullptr;
+    }
+    _taskRunning = false;
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    // Let the touch task finish its transfer and exit: deleting it could leave
+    // the Wire lock held.
+    _touchTaskRun = false;
+    for (int i = 0; i < 50 && _touchTask; ++i) delay(2);
+#endif
+#if BOOK32_HAS_TOUCH
+    touch.stop();
+#endif
+    clearCallback();
+    clearTouchCallback();
+}
+
+void InputMgr::inputTask(void* parameter) {
+    InputMgr* self = static_cast<InputMgr*>(parameter);
+    while (true) {
+        self->btn.tick();
+#if defined(BOARD_SEEED_STICKY)
+        self->btnUp.tick();
+        self->btnDown.tick();
+#endif
+#if defined(PIN_BUTTON_PREV)
+        self->btnPrev.tick();
+        self->btnHome.tick();
+#endif
+#if BOOK32_HAS_TOUCH
+        self->pollTouch();
+#endif
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+void InputMgr::enqueueAction(InputAction action) {
+    if (action == INPUT_NONE) return;
+    portENTER_CRITICAL(&_queueMux);
+    uint8_t nextHead = (_queueHead + 1) % QUEUE_SIZE;
+    if (nextHead != _queueTail) {
+        _queue[_queueHead] = {action, 0, 0, false};
+        _queueHead = nextHead;
+    }
+    portEXIT_CRITICAL(&_queueMux);
+}
+
+void InputMgr::dropInputBefore(unsigned long now) {
+    portENTER_CRITICAL(&_queueMux);
+    _queueTail = _queueHead;
+    portEXIT_CRITICAL(&_queueMux);
+    _touchCutoff = now;
+}
+
+void InputMgr::enqueueTouch(uint16_t x, uint16_t y) {
+    portENTER_CRITICAL(&_queueMux);
+    uint8_t nextHead = (_queueHead + 1) % QUEUE_SIZE;
+    if (nextHead != _queueTail) {
+        _queue[_queueHead] = {INPUT_NONE, x, y, true};
+        _queueHead = nextHead;
+    }
+    portEXIT_CRITICAL(&_queueMux);
+}
+
+bool InputMgr::dequeueEvent(InputEvent& event) {
+    bool hasEvent = false;
+    portENTER_CRITICAL(&_queueMux);
+    if (_queueTail != _queueHead) {
+        event = _queue[_queueTail];
+        _queueTail = (_queueTail + 1) % QUEUE_SIZE;
+        hasEvent = true;
+    }
+    portEXIT_CRITICAL(&_queueMux);
+    return hasEvent;
+}
+
+void InputMgr::staticClick(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onClick(); }
+void InputMgr::staticDoubleClick(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onDoubleClick(); }
+void InputMgr::staticLongPress(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onLongPress(); }
+void InputMgr::staticUp(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onUp(); }
+void InputMgr::staticDown(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onDown(); }
+void InputMgr::staticHome(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onHome(); }
+void InputMgr::staticHomeLong(void* ptr) { if (ptr) static_cast<InputMgr*>(ptr)->onHomeLong(); }
+
+void InputMgr::onClick() {
+    BatteryMgr::getInstance().resetIdleTimer();
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    metalioKey(MetalioControls::KEY_BOOT);  // holding BOOT for 2 s always sleeps
+#elif BOOK32_HAS_TOUCH
+    enqueueAction(INPUT_SELECT);
+#else
+    enqueueAction(INPUT_NEXT);
+#endif
+}
+
+void InputMgr::onDoubleClick() {
+    BatteryMgr::getInstance().resetIdleTimer();
+    enqueueAction(INPUT_PREV);
+}
+
+void InputMgr::onLongPress() {
+#if BOOK32_HAS_TOUCH
+    enqueueAction(INPUT_POWER_SLEEP);
+#else
+    BatteryMgr::getInstance().resetIdleTimer();
+    enqueueAction(INPUT_SELECT);
+#endif
+}
+
+void InputMgr::onUp() {
+    BatteryMgr::getInstance().resetIdleTimer();
+    enqueueAction(INPUT_PREV);
+}
+
+void InputMgr::onDown() {
+    BatteryMgr::getInstance().resetIdleTimer();
+    enqueueAction(INPUT_NEXT);
+}
+
+void InputMgr::onHome() {
+    BatteryMgr::getInstance().resetIdleTimer();
+    enqueueAction(INPUT_HOME);
+}
+
+void InputMgr::onHomeLong() {
+    BatteryMgr::getInstance().resetIdleTimer();
+    enqueueAction(INPUT_SETTINGS);
+}
+
+#if defined(BOARD_METALIO_EINK4_PLUS)
+void InputMgr::touchTaskMain(void* arg) {
+    auto* self = static_cast<InputMgr*>(arg);
+    TouchFrame last = {};
+    uint16_t keysHeld = 0xFFFF;  // keys held since power-on are not presses
+    uint32_t keysReadAt = 0;
+    unsigned long failedSince = 0;
+    bool full = false;
+    while (self->_touchTaskRun) {
+        TouchFrame f = {};
+        f.at = millis();
+        uint16_t xs[5], ys[5];
+        const bool read = self->touch.readPoints(xs, ys, f.count, f.home);
+        // Diagnostics: say when the controller stops answering, and for how long.
+        if (!read && !failedSince) {
+            failedSince = f.at ? f.at : 1;
+            Serial.println("Touch task: controller not answering");
+        } else if (read && failedSince) {
+            Serial.printf("Touch task: controller back after %lu ms\n", (unsigned long)(f.at - failedSince));
+            failedSince = 0;
+        }
+        if (uxQueueSpacesAvailable(self->_touchFrames) == 0 && !full) {
+            full = true;
+            Serial.println("Touch task: queue full (loop not reading touch)");
+        } else if (uxQueueSpacesAvailable(self->_touchFrames) > 0) {
+            full = false;
+        }
+        if (read) {
+            if (f.count > 2) f.count = 2;
+            for (uint8_t i = 0; i < f.count; ++i) { f.x[i] = xs[i]; f.y[i] = ys[i]; }
+            f.bezel = self->touch.takeBezelPress();
+            portENTER_CRITICAL(&self->_liveMux);
+            if (f.count && !self->_liveCount) {
+                self->_pressX = f.x[0]; self->_pressY = f.y[0];
+                self->_pressPending = true;
+            }
+            self->_liveCount = f.count;
+            for (uint8_t i = 0; i < f.count; ++i) { self->_liveX[i] = f.x[i]; self->_liveY[i] = f.y[i]; }
+            portEXIT_CRITICAL(&self->_liveMux);
+            // Keep every change of finger count and every key; moves only
+            // while there is room, so a long drag cannot push out a tap.
+            const bool changed = f.count != last.count || f.home || f.bezel;
+            // Diagnostics: every finger down and lift the controller reports.
+            if (f.count != last.count)
+                Serial.printf("Touch task: %u finger(s) at %u,%u\n", f.count, f.count ? f.x[0] : 0,
+                              f.count ? f.y[0] : 0);
+            const bool moved = f.count && (f.x[0] != last.x[0] || f.y[0] != last.y[0] ||
+                                           f.x[1] != last.x[1] || f.y[1] != last.y[1]);
+            if (changed || (moved && uxQueueSpacesAvailable(self->_touchFrames) > 8)) {
+                if (xQueueSend(self->_touchFrames, &f, 0) == pdTRUE) last = f;
+            }
+        }
+        if (f.at - keysReadAt >= 20) {
+            keysReadAt = f.at;
+            const uint16_t held = MetalioBoard::heldKeys();
+            self->_keyPresses.fetch_or(held & ~keysHeld);
+            self->_keysHeldNow = held;
+            keysHeld = held;
+        }
+        // The motor's pulse ends here too: the loop is held for a whole
+        // screen refresh, which made a 35 ms buzz last as long.
+        MetalioControls::instance().endVibration();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    self->_touchTask = nullptr;
+    vTaskDelete(nullptr);
+}
+#endif
+
+void InputMgr::pollTouch() {
+#if BOOK32_HAS_TOUCH
+#if BOOK32_HAS_MULTITOUCH
+    uint16_t nx[5], ny[5];
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    if (_touchTask) {
+        // Oldest first, each as it was when it happened.
+        TouchFrame f;
+        while (xQueueReceive(_touchFrames, &f, 0) == pdTRUE) {
+            if (f.bezel) {
+                BatteryMgr::getInstance().resetIdleTimer();
+                metalioKey(f.bezel == 2 ? MetalioControls::KEY_LEFT_BAR : MetalioControls::KEY_RIGHT_BAR);
+            }
+            for (uint8_t i = 0; i < f.count; ++i) { nx[i] = f.x[i]; ny[i] = f.y[i]; }
+            touchPoints(nx, ny, f.count, f.home, f.at);
+        }
+        return;
+    }
+#endif
+    uint8_t count = 0;
+    bool homePressed = false;
+    if (!touch.readPoints(nx, ny, count, homePressed)) return;
+    touchPoints(nx, ny, count, homePressed, millis());
+#else
+    bool touching = false;
+    uint16_t nativeX = 0;
+    uint16_t nativeY = 0;
+    if (!touch.readFrame(touching, nativeX, nativeY)) return;
+    touchState(touching, nativeX, nativeY, millis());
+#endif
+#endif
+}
+
+#if BOOK32_HAS_TOUCH
+#if BOOK32_HAS_MULTITOUCH
+void InputMgr::touchPoints(const uint16_t* nx, const uint16_t* ny, uint8_t count, bool homePressed,
+                           unsigned long at) {
+    // LILYGO polls on the display-owning loop (all H752-01 peripherals share
+    // Wire); Sticky polls from the input task; the Metalio from its touch
+    // task. All keep every held finger.
+    _pointCount = 0;
+    _pointsAt = at;
+#if BOOK32_PARALLEL_EPD
+    if (homePressed) {
+        _touchDown = false; // Cancel any pending screen tap; bezel is separate.
+#if defined(BOARD_METALIO_EINK4_PLUS)
+        BatteryMgr::getInstance().resetIdleTimer();
+        metalioKey(MetalioControls::KEY_ROUND);
+#else
+        mappedButton(true);
+#endif
+        return;
+    }
+#endif
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < count; ++i) {
+        uint16_t sx, sy;
+        if (DisplayMgr::getInstance().mapNativeTouchToScreen(nx[i], ny[i], sx, sy))
+            _points[kept++] = {sx, sy};
+    }
+    _pointCount = kept;
+    const bool touching = _pointCount > 0;
+    touchState(touching, touching ? nx[0] : 0, touching ? ny[0] : 0, at);
+}
+#endif
+
+void InputMgr::touchState(bool touching, uint16_t nativeX, uint16_t nativeY, unsigned long at) {
+    uint16_t x = _touchLastX;
+    uint16_t y = _touchLastY;
+    if (touching && !DisplayMgr::getInstance().mapNativeTouchToScreen(nativeX, nativeY, x, y)) return;
+
+    if (touching) {
+        if (!_touchDown) {
+            _touchDown = true;
+            _touchMoved = false;
+            _touchStartX = _touchLastX = x;
+            _touchStartY = _touchLastY = y;
+            _touchStartedAt = at;
+        } else {
+            _touchLastX = x;
+            _touchLastY = y;
+            if (abs(static_cast<int>(x) - static_cast<int>(_touchStartX)) > 24 ||
+                abs(static_cast<int>(y) - static_cast<int>(_touchStartY)) > 24) {
+                _touchMoved = true;
+            }
+        }
+    } else if (_touchDown) {
+        unsigned long held = at - _touchStartedAt;
+        _touchDown = false;
+        if (_touchMoved || held >= 1200)
+            Serial.printf("Touch: lift ignored (%s, held %lu ms)\n", _touchMoved ? "moved" : "long", held);
+        if (int32_t(_touchStartedAt - _touchCutoff) < 0) {
+            Serial.printf("Touch: tap at %u,%u dropped (made while the screen changed)\n", _touchLastX, _touchLastY);
+        } else if (!_touchMoved && held < 1200) {
+            BatteryMgr::getInstance().resetIdleTimer();
+            const unsigned long late = millis() - at;
+            Serial.printf("Touch: tap at %u,%u, %lu ms after lift\n", _touchLastX, _touchLastY, late);
+            enqueueTouch(_touchLastX, _touchLastY);
+        }
+    }
+}
+#endif
+
+#if BOOK32_PARALLEL_EPD
+void InputMgr::pollFrontlightButton() {
+    const uint32_t now = millis();
+    if (uint32_t(now - _frontlightPolledAt) < 20) return;
+    _frontlightPolledAt = now;
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    // Bezel PREV / NEXT (touch controller) and the expander's side keys, on the
+    // display-owning loop like every other I2C device. Keys act on press.
+    // Each key does what Settings > Light & buttons assigns it.
+    uint16_t pressed;
+    if (_touchTask) {
+        pressed = _keyPresses.exchange(0);  // recorded by the touch task
+    } else {
+        if (const uint8_t bezel = touch.takeBezelPress()) {
+            BatteryMgr::getInstance().resetIdleTimer();
+            metalioKey(bezel == 2 ? MetalioControls::KEY_LEFT_BAR : MetalioControls::KEY_RIGHT_BAR);
+        }
+        const uint16_t held = MetalioBoard::heldKeys();
+        pressed = held & ~_metalioKeysHeld;
+        _metalioKeysHeld = held;
+    }
+    if (!pressed) return;
+    BatteryMgr::getInstance().resetIdleTimer();
+    {
+        // In a game only volume actions run (page turns and the like would
+        // reach the game as keys).
+        const auto& keys = MetalioControls::instance().settings().keys;
+        auto volume = [&](int key) {
+            return keys[key] == MetalioControls::LOUDER || keys[key] == MetalioControls::QUIETER;
+        };
+        if ((pressed & (1u << MetalioBoard::PIN_VOLUME_UP)) && (!_gameKeys || volume(MetalioControls::KEY_VOLUME_UP)))
+            metalioKey(MetalioControls::KEY_VOLUME_UP);
+        if ((pressed & (1u << MetalioBoard::PIN_VOLUME_DOWN)) && (!_gameKeys || volume(MetalioControls::KEY_VOLUME_DOWN)))
+            metalioKey(MetalioControls::KEY_VOLUME_DOWN);
+    }
+    if (pressed & (1u << MetalioBoard::PIN_POWER_KEY)) metalioKey(MetalioControls::KEY_POWER);
+#else
+    // Run only on the display-owning loop, never a second I2C task. FastEPD
+    // already configures IO1_2 as input; do not touch its cached power outputs.
+    Wire.beginTransmission(FRONTLIGHT_BUTTON_I2C_ADDRESS);
+    Wire.write(FRONTLIGHT_BUTTON_INPUT_REGISTER);
+    bool valid = Wire.endTransmission(false) == 0;
+    bool pressed = false;
+    if (valid) {
+        valid = Wire.requestFrom(uint8_t(FRONTLIGHT_BUTTON_I2C_ADDRESS), uint8_t(1)) == 1;
+        if (valid) pressed = (Wire.read() & FRONTLIGHT_BUTTON_MASK) == 0;
+        else while (Wire.available()) Wire.read();
+    }
+    if (_frontlightButton.update(valid, pressed, now)) {
+        mappedButton(false);
+    }
+#endif
+}
+
+#if defined(BOARD_METALIO_EINK4_PLUS)
+void InputMgr::metalioKey(int key) {
+    static const InputAction actions[] = {INPUT_NEXT, INPUT_PREV, INPUT_SELECT, INPUT_BACK, INPUT_HOME};
+    const auto action = MetalioControls::instance().keyPressed(MetalioControls::Key(key));
+    if (action <= MetalioControls::HOME) enqueueAction(actions[action]);
+    else if (action == MetalioControls::SLEEP) enqueueAction(INPUT_POWER_SLEEP);
+}
+#endif
+
+void InputMgr::mappedButton(bool front) {
+    const auto action = front ? LilygoControls::instance().frontAction() : LilygoControls::instance().sideAction();
+    BatteryMgr::getInstance().resetIdleTimer();
+    if (action == LilygoControls::HOME) enqueueAction(INPUT_HOME);
+    else if (action == LilygoControls::BACK) enqueueAction(INPUT_BACK);
+    else if (action == LilygoControls::LIGHT) {
+        auto& display = DisplayMgr::getInstance().getDisplay();
+        display.setFrontlight(!display.frontlightOn());
+        Serial.printf("Frontlight: %s (%s)\n", display.frontlightOn() ? "on" : "off", front ? "front touch key" : "S3 switch");
+    }
+}
+
+#endif
+
+#if BOOK32_HAS_MULTITOUCH
+uint8_t InputMgr::heldTouches(TouchPoint* points) const {
+    uint8_t count = 0;
+#if defined(BOARD_METALIO_EINK4_PLUS)
+    if (_touchTask) {
+        // Straight from the touch task: a finger held still stays held, and a
+        // press that came and went during a refresh is reported once.
+        uint16_t nx[2], ny[2];
+        uint8_t live;
+        portENTER_CRITICAL(&_liveMux);
+        live = _liveCount;
+        for (uint8_t i = 0; i < live; ++i) { nx[i] = _liveX[i]; ny[i] = _liveY[i]; }
+        if (!live && _pressPending) { nx[0] = _pressX; ny[0] = _pressY; live = 1; }
+        _pressPending = false;
+        portEXIT_CRITICAL(&_liveMux);
+        for (uint8_t i = 0; i < live; ++i) {
+            uint16_t sx, sy;
+            if (DisplayMgr::getInstance().mapNativeTouchToScreen(nx[i], ny[i], sx, sy)) points[count++] = {sx, sy};
+        }
+    } else
+#endif
+    {
+        count = millis() - _pointsAt > 250 ? 0 : _pointCount;
+        for (uint8_t i = 0; i < count; ++i) points[i] = _points[i];
+    }
+    if (count < 5 && long(_injectedUntil - millis()) > 0) points[count++] = _injected;
+    if (_motionActive && count < 4) {
+        const Motion& m = _motion;
+        const unsigned long elapsed = millis() - m.start;
+        if (elapsed <= m.ms) {
+            const float t = float(elapsed) / m.ms;
+            const int x = m.x0 + int((m.x1 - m.x0) * t), y = m.y0 + int((m.y1 - m.y0) * t);
+            if (m.spread0 >= 0) {
+                const int half = (m.spread0 + int((m.spread1 - m.spread0) * t)) / 2;
+                points[count++] = {uint16_t(max(0, x - half)), uint16_t(y)};
+                points[count++] = {uint16_t(x + half), uint16_t(y)};
+            } else {
+                points[count++] = {uint16_t(x), uint16_t(y)};
+            }
+        }
+    }
+    return count;
+}
+#endif
